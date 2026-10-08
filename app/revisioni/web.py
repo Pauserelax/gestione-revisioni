@@ -232,12 +232,6 @@ PAGINA = """<!DOCTYPE html>
     <h3 style="margin:6px 0">🚛 Flotte (clienti con 4+ veicoli attivi)</h3>
     <div class="muted" style="margin-bottom:6px">Le flotte sono escluse da SMS e liste chiamate.</div>
     <table id="tabella-flotte" style="margin-bottom:22px"><thead><tr><th>Cliente</th><th>Veicoli attivi</th><th>Stato</th><th>Azione</th></tr></thead><tbody></tbody></table>
-    <h3 style="margin:6px 0">🔀 Varianti dello stesso soggetto (GFC / G.F.C. SRL, ES MOBILITY / ES MOB…)</h3>
-    <div class="muted" style="margin-bottom:6px">Stesso nucleo del nome al netto di punteggiatura e forme societarie: probabilmente è un cliente solo scritto in modi diversi. Solo soggetti aziendali.</div>
-    <table id="tabella-varianti" style="margin-bottom:22px"><thead><tr><th>Gruppo</th><th>Schede (veicoli attivi/totali)</th><th>Azioni</th></tr></thead><tbody></tbody></table>
-    <h3 style="margin:6px 0">👥 Possibili clienti duplicati (stesso nome, anche scritto diversamente)</h3>
-    <div class="muted" style="margin-bottom:6px">Decidi tu: unisci in un cliente solo, oppure dichiara che sono persone diverse (non verranno più proposti).</div>
-    <table id="tabella-omonimi" style="margin-bottom:22px"><thead><tr><th>Nome</th><th>Schede</th><th>Dettaglio (telefono — veicoli)</th><th>Azioni</th></tr></thead><tbody></tbody></table>
     <h3 style="margin:6px 0">🚗 Sospetti doppioni veicolo (telaio da una fonte, targa da un'altra)</h3>
     <div class="muted" style="margin-bottom:6px">Stesso cliente (a meno di grafie diverse), stesso mese di immatricolazione: probabilmente è un veicolo solo. Unendoli, telaio, targa e telefono si ricompongono.</div>
     <table id="tabella-doppioni"><thead><tr><th>Cliente</th><th>Scheda con telaio</th><th>Scheda con targa</th><th>Azioni</th></tr></thead><tbody></tbody></table>
@@ -661,21 +655,6 @@ async function caricaFiltri() {
     <td>${f.flotta ? '<span class="badge b-tel">FLOTTA (esclusa)</span>' : '<span class="badge" style="background:#d9ead3;color:#274e13">nelle liste</span>'}</td>
     <td><div class="azioni"><button onclick="toggleFlotta(${f.id}, ${f.flotta ? 0 : 1})">${f.flotta ? 'Riporta nelle liste' : 'Marca come flotta'}</button></div></td></tr>`).join('')
     || '<tr><td colspan="4" class="muted">Nessun candidato.</td></tr>';
-  document.querySelector('#tabella-omonimi tbody').innerHTML = r.omonimi.map(g => `
-    <tr><td><b>${esc(g.nome)}</b></td><td>${g.membri.length}</td>
-    <td>${g.membri.map(m => '<div class="muted">' + esc(m.nome) + ' · ' + (esc(m.telefono) || 'senza tel.') + ' — ' + m.totali + ' veicoli (' + esc((m.mezzi || '').slice(0, 40)) + ')</div>').join('')}</td>
-    <td><div class="azioni">
-      <button onclick="decidiOmonimi('${g.chiave}', 'unisci')">🔗 Unisci</button>
-      <button onclick="decidiOmonimi('${g.chiave}', 'ignora')">👥 Persone diverse</button>
-    </div></td></tr>`).join('')
-    || '<tr><td colspan="4" class="muted">Nessun duplicato da valutare.</td></tr>';
-  document.querySelector('#tabella-varianti tbody').innerHTML = r.varianti.map(g => `
-    <tr><td><b>${esc(g.chiave)}</b><div class="muted">${g.veicoli_totali} veicoli in totale</div></td>
-    <td>${g.membri.map(m => '<div>' + esc(m.nome) + ' <span class="muted">(' + m.attivi + '/' + m.totali + (m.flotta ? ', flotta' : '') + (m.telefono ? ', ' + esc(m.telefono) : '') + ')</span></div>').join('')}</td>
-    <td><div class="azioni">
-      <button onclick="decidiVarianti('${g.chiave}', [${g.membri.map(m => m.id).join(',')}], 'unisci')">🔗 Stesso soggetto</button>
-      <button onclick="decidiVarianti('${g.chiave}', [], 'ignora')">❌ Soggetti diversi</button>
-    </div></td></tr>`).join('') || '<tr><td colspan="3" class="muted">Nessuna variante da valutare.</td></tr>';
   document.querySelector('#tabella-doppioni tbody').innerHTML =
     r.doppioni.map(rigaDoppione).join('') || '<tr><td colspan="4" class="muted">Nessun sospetto doppione.</td></tr>';
   document.querySelector('#tabella-conflitti tbody').innerHTML =
@@ -719,20 +698,8 @@ async function decidiDoppione(chiave, idTelaio, idTarga, azione) {
   if (r.messaggio) alert(r.messaggio);
   caricaFiltri(); carica();
 }
-async function decidiVarianti(chiave, ids, azione) {
-  if (azione === 'unisci' && !confirm('Unisco tutte queste schede in un cliente solo?')) return;
-  const r = await api('/api/varianti', {chiave, ids, azione});
-  if (r.messaggio) alert(r.messaggio);
-  caricaFiltri(); carica();
-}
 async function togglePv(codice, escluso) { await api('/api/pv', {codice, escluso}); caricaFiltri(); carica(); }
 async function toggleFlotta(id, flotta) { await api('/api/flotta', {cliente_id: id, flotta}); caricaFiltri(); carica(); }
-async function decidiOmonimi(chiave, azione) {
-  if (azione === 'unisci' && !confirm('Unisco tutte queste schede in un cliente solo?')) return;
-  const r = await api('/api/omonimi', {chiave, azione});
-  if (r.messaggio) alert(r.messaggio);
-  caricaFiltri(); carica();
-}
 
 let timerCerca;
 document.getElementById('cerca-cliente').addEventListener('input', e => {
@@ -1119,10 +1086,8 @@ def crea_handler(percorso_db: Path):
                             "flotte": [{"id": r["id"], "nome": r["nome"], "veicoli": r["veicoli"],
                                         "flotta": bool(r["flotta"])}
                                        for r in database.candidati_flotta(conn, soglia=4)],
-                            "omonimi": database.gruppi_omonimi(conn)[:60],
                             "doppioni": database.trova_doppioni_veicoli(conn)[:80],
                             "conflitti": database.gruppi_veicoli_duplicati(conn)[:150],
-                            "varianti": database.gruppi_varianti_flotta(conn)[:60],
                         })
                     elif url.path == "/api/dekra":
                         _json(self, database.statistiche_dekra(conn))
@@ -1204,14 +1169,6 @@ def crea_handler(percorso_db: Path):
                             _json(self, {"errore": str(e)[:200]}, 400)
                     elif self.path == "/api/aggiorna":
                         self._aggiorna(conn, dati, invalida)
-                    elif self.path == "/api/varianti":
-                        if dati.get("azione") == "unisci":
-                            n = database.unisci_clienti(conn, dati.get("ids", []))
-                            invalida()
-                            _json(self, {"ok": True, "messaggio": f"Unite {n + 1} schede in un cliente solo."})
-                        else:
-                            database.ignora_varianti(conn, dati.get("chiave", ""))
-                            _json(self, {"ok": True, "messaggio": "Registrato: sono soggetti diversi."})
                     elif self.path == "/api/doppioni":
                         if dati.get("azione") == "unisci":
                             database.unisci_veicoli(conn, dati["id_telaio"], dati["id_targa"])
@@ -1220,15 +1177,6 @@ def crea_handler(percorso_db: Path):
                         else:
                             database.ignora_doppione(conn, dati.get("chiave", ""))
                             _json(self, {"ok": True, "messaggio": "Registrato: sono veicoli diversi."})
-                    elif self.path == "/api/omonimi":
-                        chiave = dati.get("chiave") or dati.get("nome", "")
-                        if dati.get("azione") == "unisci":
-                            n = database.unisci_gruppo(conn, chiave)
-                            invalida()
-                            _json(self, {"ok": True, "messaggio": f"Unite {n + 1} schede in un cliente solo."})
-                        else:
-                            database.ignora_omonimi(conn, chiave)
-                            _json(self, {"ok": True, "messaggio": "Registrato: sono persone diverse, non verranno più proposti."})
                     elif self.path == "/api/conflitti":
                         if dati.get("azione") == "tutti":
                             unite = database.unisci_veicoli_duplicati(conn)
