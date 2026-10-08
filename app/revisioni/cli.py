@@ -300,8 +300,8 @@ def cmd_nuovo_veicolo(args) -> None:
         if not args.telefono:
             sys.exit(f"Cliente '{args.cliente}' non trovato: per crearlo nuovo indica anche --telefono.")
         cliente_id = conn.execute(
-            "INSERT INTO clienti (nome, telefono) VALUES (?, ?)",
-            (args.cliente.upper(), args.telefono),
+            "INSERT INTO clienti (nome, telefono, chiave_nome) VALUES (?, ?, ?)",
+            (args.cliente.upper(), args.telefono, database.chiave_nome(args.cliente.upper())),
         ).lastrowid
         conn.commit()
         print(f"Cliente nuovo creato: {args.cliente.upper()}")

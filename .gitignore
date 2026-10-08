@@ -2,6 +2,7 @@
 dati/
 liste/
 import/
+in_arrivo/
 build/
 *.db
 *.db-*

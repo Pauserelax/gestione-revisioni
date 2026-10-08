@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import db as database
-from . import invii
+from . import in_arrivo, invii
 from .scadenze import calcola_scadenze, da_contattare
 
 _lock = threading.Lock()
@@ -37,6 +37,16 @@ PAGINA = """<!DOCTYPE html>
   nav button { border: none; background: none; padding: 12px 16px; font-size: 14px; cursor: pointer; border-bottom: 3px solid transparent; }
   nav button.attivo { border-bottom-color: #23395d; font-weight: 600; }
   #btn-nuovo { border: none; border-radius: 8px; padding: 8px 14px; cursor: pointer; background: #2e9d5b; color: #fff; font-weight: 700; font-size: 15px; margin-right: 8px; }
+  #banner-arrivo { display:none; background:#fff8e1; border:1px solid #e8b400; border-radius:8px; margin:10px 16px; padding:10px 14px; }
+  #banner-arrivo .file { display:flex; gap:10px; align-items:center; padding:6px 0; border-top:1px solid #f0e2a8; flex-wrap:wrap; }
+  #banner-arrivo .file:first-of-type { border-top:none; }
+  #banner-arrivo .info { flex:1; min-width:220px; }
+  #banner-arrivo .avviso { color:#b3261e; font-size:12px; }
+  dialog#dlg-riepilogo { border:none; border-radius:12px; padding:20px 24px; width:min(520px,94vw); box-shadow:0 8px 30px rgba(0,0,0,.3); }
+  dialog#dlg-riepilogo::backdrop { background:rgba(0,0,0,.4); }
+  dialog#dlg-riepilogo table { border-collapse:collapse; width:100%; margin:8px 0 14px; }
+  dialog#dlg-riepilogo td { padding:5px 8px; border-bottom:1px solid #eee; }
+  dialog#dlg-riepilogo td:last-child { text-align:right; font-weight:600; }
   dialog#dlg-nuovo { border: none; border-radius: 12px; padding: 20px 24px; width: min(520px, 94vw); box-shadow: 0 8px 30px rgba(0,0,0,.3); }
   dialog#dlg-nuovo::backdrop { background: rgba(0,0,0,.4); }
   dialog#dlg-nuovo h3 { margin: 0 0 12px; }
@@ -118,6 +128,9 @@ PAGINA = """<!DOCTYPE html>
   <button data-tab="filtri">⚙️ Filtri</button>
   <button data-tab="aiuto">❓ Legenda</button>
 </nav>
+<div id="banner-arrivo"></div>
+<dialog id="dlg-riepilogo"><h3>✅ Importazione completata</h3><div id="riepilogo-corpo"></div>
+  <button onclick="document.getElementById('dlg-riepilogo').close()">Chiudi</button></dialog>
 <dialog id="dlg-nuovo">
   <form method="dialog" onsubmit="return false">
     <h3>＋ Nuovo cliente revisione</h3>
@@ -222,12 +235,15 @@ PAGINA = """<!DOCTYPE html>
     <h3 style="margin:6px 0">🔀 Varianti dello stesso soggetto (GFC / G.F.C. SRL, ES MOBILITY / ES MOB…)</h3>
     <div class="muted" style="margin-bottom:6px">Stesso nucleo del nome al netto di punteggiatura e forme societarie: probabilmente è un cliente solo scritto in modi diversi. Solo soggetti aziendali.</div>
     <table id="tabella-varianti" style="margin-bottom:22px"><thead><tr><th>Gruppo</th><th>Schede (veicoli attivi/totali)</th><th>Azioni</th></tr></thead><tbody></tbody></table>
-    <h3 style="margin:6px 0">👥 Possibili clienti duplicati (stesso nome)</h3>
+    <h3 style="margin:6px 0">👥 Possibili clienti duplicati (stesso nome, anche scritto diversamente)</h3>
     <div class="muted" style="margin-bottom:6px">Decidi tu: unisci in un cliente solo, oppure dichiara che sono persone diverse (non verranno più proposti).</div>
     <table id="tabella-omonimi" style="margin-bottom:22px"><thead><tr><th>Nome</th><th>Schede</th><th>Dettaglio (telefono — veicoli)</th><th>Azioni</th></tr></thead><tbody></tbody></table>
     <h3 style="margin:6px 0">🚗 Sospetti doppioni veicolo (telaio da una fonte, targa da un'altra)</h3>
     <div class="muted" style="margin-bottom:6px">Stesso cliente (a meno di grafie diverse), stesso mese di immatricolazione: probabilmente è un veicolo solo. Unendoli, telaio, targa e telefono si ricompongono.</div>
     <table id="tabella-doppioni"><thead><tr><th>Cliente</th><th>Scheda con telaio</th><th>Scheda con targa</th><th>Azioni</th></tr></thead><tbody></tbody></table>
+    <h3 style="margin:22px 0 6px">🔁 Stessa targa su due clienti (passaggio di proprietà?)</h3>
+    <div class="muted" style="margin-bottom:6px">La stessa targa risulta attiva su due intestatari. Di norma il più recente per data di importazione è il nuovo proprietario: "Passaggio" lo conferma, il vecchio finisce in Da recuperare con lo storico intatto. Se i due nomi sono la stessa persona, usa "Stessa persona".</div>
+    <table id="tabella-conflitti"><thead><tr><th>Targa</th><th>Intestatari (data import — file)</th><th>Azioni</th></tr></thead><tbody></tbody></table>
   </section>
   <section id="tab-cerca" style="display:none">
     <div class="filtri"><input type="search" id="cerca-cliente" placeholder="Nome, telefono, targa o telaio… (min 3 caratteri)"></div>
@@ -363,6 +379,43 @@ document.getElementById('file-aggiorna').addEventListener('change', async e => {
   alert('Import completato:\\n\\n' + esiti.join('\\n'));
   carica();
 });
+
+async function controllaInArrivo() {
+  const box = document.getElementById('banner-arrivo');
+  let r;
+  try { r = await api('/api/in-arrivo'); } catch (e) { return; }
+  const files = r.files || [];
+  if (!files.length) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  box.style.display = 'block';
+  box.innerHTML = '<b>📥 ' + files.length + (files.length == 1 ? ' nuovo file' : ' nuovi file') +
+    ' in attesa di conferma</b>' + files.map(f => {
+      const nome = JSON.stringify(f.nome).replace(/"/g, '&quot;');
+      const ok = !f.errore;
+      return '<div class="file"><div class="info"><b>' + esc(f.nome) + '</b><br>' +
+        '<span class="muted">' + esc(f.tipo) + (ok ? ' · ' + f.righe + ' righe' : '') + ' · esportato ' + esc(f.modificato) + '</span>' +
+        (f.errore ? '<div class="avviso">⚠️ ' + esc(f.errore) + '</div>' : '') +
+        (f.gia_importato ? '<div class="avviso">⚠️ Un file con questo nome è già stato importato il ' + esc(f.gia_importato) + '</div>' : '') +
+        '</div>' + (ok ? '<button onclick="importaInArrivo(' + nome + ')">Importa</button>' : '') +
+        '<button onclick="scartaInArrivo(' + nome + ')">Scarta</button></div>';
+    }).join('');
+}
+async function importaInArrivo(nome) {
+  const r = await api('/api/in-arrivo-importa', {nome});
+  if (r.errore) { alert('Import non riuscito: ' + r.errore); controllaInArrivo(); return; }
+  document.getElementById('riepilogo-corpo').innerHTML = '<p><b>' + esc(r.file) + '</b><br><span class="muted">' + esc(r.tipo) +
+    '</span></p><table>' + r.metriche.map(m => '<tr><td>' + esc(m[0]) + '</td><td>' + m[1] + '</td></tr>').join('') + '</table>' +
+    ((r.trasferiti || []).length ? '<p><b>Passaggi di proprietà</b> <span class="muted">(il veicolo è ora intestato al nuovo cliente)</span></p><table>' +
+      r.trasferiti.map(t => '<tr><td>' + esc(t.targa) + '</td><td style="text-align:left;font-weight:400">' + esc(t.da) + ' → <b>' + esc(t.a) + '</b></td></tr>').join('') + '</table>' : '');
+  document.getElementById('dlg-riepilogo').showModal();
+  controllaInArrivo(); carica();
+}
+async function scartaInArrivo(nome) {
+  if (!confirm('Scartare ' + nome + '? Il file viene messo da parte e non importato.')) return;
+  await api('/api/in-arrivo-scarta', {nome});
+  controllaInArrivo();
+}
+controllaInArrivo();
+setInterval(controllaInArrivo, 60000);
 
 function aggiornaBarra() {
   document.getElementById('barra-selezione').style.display = SELEZIONE.size ? '' : 'none';
@@ -607,10 +660,10 @@ async function caricaFiltri() {
     || '<tr><td colspan="4" class="muted">Nessun candidato.</td></tr>';
   document.querySelector('#tabella-omonimi tbody').innerHTML = r.omonimi.map(g => `
     <tr><td><b>${esc(g.nome)}</b></td><td>${g.membri.length}</td>
-    <td>${g.membri.map(m => '<div class="muted">' + (esc(m.telefono) || 'senza tel.') + ' — ' + m.totali + ' veicoli (' + esc((m.mezzi || '').slice(0, 40)) + ')</div>').join('')}</td>
+    <td>${g.membri.map(m => '<div class="muted">' + esc(m.nome) + ' · ' + (esc(m.telefono) || 'senza tel.') + ' — ' + m.totali + ' veicoli (' + esc((m.mezzi || '').slice(0, 40)) + ')</div>').join('')}</td>
     <td><div class="azioni">
-      <button onclick="decidiOmonimi('${esc(g.nome).replace(/'/g, '')}', 'unisci')">🔗 Unisci</button>
-      <button onclick="decidiOmonimi('${esc(g.nome).replace(/'/g, '')}', 'ignora')">👥 Persone diverse</button>
+      <button onclick="decidiOmonimi('${g.chiave}', 'unisci')">🔗 Unisci</button>
+      <button onclick="decidiOmonimi('${g.chiave}', 'ignora')">👥 Persone diverse</button>
     </div></td></tr>`).join('')
     || '<tr><td colspan="4" class="muted">Nessun duplicato da valutare.</td></tr>';
   document.querySelector('#tabella-varianti tbody').innerHTML = r.varianti.map(g => `
@@ -622,6 +675,28 @@ async function caricaFiltri() {
     </div></td></tr>`).join('') || '<tr><td colspan="3" class="muted">Nessuna variante da valutare.</td></tr>';
   document.querySelector('#tabella-doppioni tbody').innerHTML =
     r.doppioni.map(rigaDoppione).join('') || '<tr><td colspan="4" class="muted">Nessun sospetto doppione.</td></tr>';
+  document.querySelector('#tabella-conflitti tbody').innerHTML =
+    (r.conflitti || []).map(rigaConflitto).join('') || '<tr><td colspan="3" class="muted">Nessun conflitto di intestazione.</td></tr>';
+}
+function rigaConflitto(c) {
+  const nuovo = c[c.nuovo], vecchio = c[c.nuovo === 'a' ? 'b' : 'a'];
+  const lato = (x, etichetta) => '<div><b>' + esc(x.cliente) + '</b> <span class="muted">' + etichetta + ' · ' +
+    (x.importato || 'data ignota') + ' — ' + esc(x.file) + (x.telefono ? ' · ' + esc(x.telefono) : '') + '</span></div>';
+  return `<tr><td><b>${esc(c.targa)}</b><div class="muted">${esc(nuovo.veicolo)}</div>${c.stessa_persona ? '<div><span class="badge b-avviso">stesso nome</span></div>' : ''}</td>
+    <td>${lato(nuovo, 'più recente')}${lato(vecchio, 'precedente')}</td>
+    <td><div class="azioni">
+      <button onclick="decidiConflitto('${c.chiave}', ${nuovo.vid}, ${vecchio.vid}, 'passaggio')">🔁 Passaggio: ${esc(nuovo.cliente.slice(0, 18))}</button>
+      <button onclick="decidiConflitto('${c.chiave}', ${nuovo.vid}, ${vecchio.vid}, 'stessa')">🔗 Stessa persona</button>
+      <button onclick="decidiConflitto('${c.chiave}', ${nuovo.vid}, ${vecchio.vid}, 'ignora')">❌ Veicoli diversi</button>
+    </div></td></tr>`;
+}
+async function decidiConflitto(chiave, vidNuovo, vidVecchio, azione) {
+  const testi = {passaggio: 'Confermo il passaggio di proprietà? Il precedente intestatario risulterà senza questa auto.',
+                 stessa: 'Confermo: è la stessa persona? Unisco clienti e schede veicolo.'};
+  if (testi[azione] && !confirm(testi[azione])) return;
+  const r = await api('/api/conflitti', {chiave, vid_nuovo: vidNuovo, vid_vecchio: vidVecchio, azione});
+  if (r.messaggio) alert(r.messaggio);
+  caricaFiltri(); carica();
 }
 function rigaDoppione(d) {
   return `<tr><td><b>${esc(d.cliente_a)}</b>${d.cliente_a !== d.cliente_b ? '<div class="muted">vs ' + esc(d.cliente_b) + '</div>' : ''}</td>
@@ -646,9 +721,9 @@ async function decidiVarianti(chiave, ids, azione) {
 }
 async function togglePv(codice, escluso) { await api('/api/pv', {codice, escluso}); caricaFiltri(); carica(); }
 async function toggleFlotta(id, flotta) { await api('/api/flotta', {cliente_id: id, flotta}); caricaFiltri(); carica(); }
-async function decidiOmonimi(nome, azione) {
-  if (azione === 'unisci' && !confirm('Unisco tutte le schede "' + nome + '" in un cliente solo?')) return;
-  const r = await api('/api/omonimi', {nome, azione});
+async function decidiOmonimi(chiave, azione) {
+  if (azione === 'unisci' && !confirm('Unisco tutte queste schede in un cliente solo?')) return;
+  const r = await api('/api/omonimi', {chiave, azione});
   if (r.messaggio) alert(r.messaggio);
   caricaFiltri(); carica();
 }
@@ -789,6 +864,8 @@ def crea_handler(percorso_db: Path):
     # Un invio bulk alla volta per canale (l'I/O di rete gira fuori da _lock).
     invio_in_corso = {"sms": False, "brevo": False}
     config_invii = percorso_db.parent / invii.NOME_FILE_CONFIG
+    cartella_arrivo = percorso_db.parent.parent / "in_arrivo"
+    cartella_arrivo.mkdir(exist_ok=True)
 
     def scadenze_cache(includi_esclusi: bool = False):
         chiave = "tutte" if includi_esclusi else "attive"
@@ -1038,6 +1115,7 @@ def crea_handler(percorso_db: Path):
                                        for r in database.candidati_flotta(conn, soglia=4)],
                             "omonimi": database.gruppi_omonimi(conn)[:60],
                             "doppioni": database.trova_doppioni_veicoli(conn)[:80],
+                            "conflitti": database.conflitti_proprieta(conn)[:100],
                             "varianti": database.gruppi_varianti_flotta(conn)[:60],
                         })
                     elif url.path == "/api/dekra":
@@ -1047,6 +1125,8 @@ def crea_handler(percorso_db: Path):
                         clienti, troncato = self._cerca(conn, q, scadenze_cache(True))
                         _json(self, {"clienti": clienti, "troncato": troncato,
                                      "lead": self._cerca_lead(conn, q)})
+                    elif url.path == "/api/in-arrivo":
+                        _json(self, {"files": in_arrivo.elenca(cartella_arrivo, conn)})
                     elif url.path == "/api/invii-config":
                         cfg = invii.leggi_config(config_invii)
                         _json(self, invii.stato(cfg))
@@ -1105,6 +1185,17 @@ def crea_handler(percorso_db: Path):
                         database.rimuovi_da_coda(conn, int(dati.get("id", 0)))
                         invalida()
                         _json(self, {"ok": True})
+                    elif self.path in ("/api/in-arrivo-importa", "/api/in-arrivo-scarta"):
+                        try:
+                            if self.path.endswith("importa"):
+                                esito = in_arrivo.importa(conn, cartella_arrivo, dati.get("nome", ""))
+                                invalida()
+                                _json(self, esito)
+                            else:
+                                in_arrivo.scarta(cartella_arrivo, dati.get("nome", ""))
+                                _json(self, {"ok": True})
+                        except Exception as e:
+                            _json(self, {"errore": str(e)[:200]}, 400)
                     elif self.path == "/api/aggiorna":
                         self._aggiorna(conn, dati, invalida)
                     elif self.path == "/api/varianti":
@@ -1124,14 +1215,19 @@ def crea_handler(percorso_db: Path):
                             database.ignora_doppione(conn, dati.get("chiave", ""))
                             _json(self, {"ok": True, "messaggio": "Registrato: sono veicoli diversi."})
                     elif self.path == "/api/omonimi":
-                        nome = dati.get("nome", "")
+                        chiave = dati.get("chiave") or dati.get("nome", "")
                         if dati.get("azione") == "unisci":
-                            n = database.unisci_gruppo(conn, nome)
+                            n = database.unisci_gruppo(conn, chiave)
                             invalida()
-                            _json(self, {"ok": True, "messaggio": f"Unite {n + 1} schede di {nome} in un cliente solo."})
+                            _json(self, {"ok": True, "messaggio": f"Unite {n + 1} schede in un cliente solo."})
                         else:
-                            database.ignora_omonimi(conn, nome)
-                            _json(self, {"ok": True, "messaggio": f"Registrato: gli omonimi '{nome}' sono persone diverse."})
+                            database.ignora_omonimi(conn, chiave)
+                            _json(self, {"ok": True, "messaggio": "Registrato: sono persone diverse, non verranno più proposti."})
+                    elif self.path == "/api/conflitti":
+                        msg = database.risolvi_conflitto(conn, int(dati.get("vid_nuovo", 0)),
+                                                         int(dati.get("vid_vecchio", 0)), dati.get("azione", ""))
+                        invalida()
+                        _json(self, {"ok": True, "messaggio": msg})
                     elif self.path == "/api/telefono":
                         self._telefono(conn, dati)
                     elif self.path == "/api/sms-segna":
@@ -1359,8 +1455,8 @@ def crea_handler(percorso_db: Path):
             if omonimo and not dati.get("forza"):
                 return _json(self, {"avvertenza": f"Esiste già un cliente con nome {nome}: se è la stessa persona, aggiungi l'auto dalla sua scheda. Se è un omonimo, salva comunque."})
             cliente_id = conn.execute(
-                "INSERT INTO clienti (nome, telefono, email) VALUES (?, ?, ?)",
-                (nome, telefono, email or None)).lastrowid
+                "INSERT INTO clienti (nome, telefono, email, chiave_nome) VALUES (?, ?, ?, ?)",
+                (nome, telefono, email or None, database.chiave_nome(nome))).lastrowid
             conn.commit()
             veicolo_id = database.inserisci_veicolo_manuale(
                 conn, cliente_id, targa, telaio or None,
@@ -1452,7 +1548,9 @@ def crea_handler(percorso_db: Path):
                                (f" — {k['note'][:60]}" if k["note"] else "") for k in conn.execute(
                         "SELECT data_contatto, esito, note FROM contatti WHERE veicolo_id = ? ORDER BY data_contatto DESC LIMIT 4",
                         (v["id"],))]
-                    if v["file_origine"]:
+                    if v["importato_at"]:
+                        eventi.append(f"ultimo import {v['importato_at'][:10]}: {v['ultimo_file'] or v['file_origine'] or ''}")
+                    elif v["file_origine"]:
                         eventi.append(f"fonte dati: {v['file_origine']}")
                     veicoli.append({
                         "marca": v["marca"] or "", "modello": v["modello"] or "",

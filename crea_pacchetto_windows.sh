@@ -8,6 +8,7 @@
 #     dati/       <- database + testi SMS (MAI toccato dagli aggiornamenti)
 #     liste/      <- excel e csv generati
 #     import/     <- dove depositare i file mensili da importare
+#     in_arrivo/  <- dove la collega salva gli export: la dashboard li propone e si importano con conferma
 #     Avvia Revisioni.bat / Importa immatricolazioni.bat
 #
 # Uso:  ./crea_pacchetto_windows.sh [--con-dati]
@@ -18,7 +19,7 @@ cd "$(dirname "$0")"
 PYVER=3.12.8
 BUILD=build/GestioneRevisioni
 rm -rf build
-mkdir -p "$BUILD"/{app,python,dati,liste,import}
+mkdir -p "$BUILD"/{app,python,dati,liste,import,in_arrivo}
 
 echo "— Scarico Python embeddable $PYVER per Windows x64…"
 curl -sL -o build/python-embed.zip "https://www.python.org/ftp/python/$PYVER/python-$PYVER-embed-amd64.zip"
@@ -88,6 +89,12 @@ GESTIONE REVISIONI — pacchetto portabile
 Avvio:        doppio click su "Avvia Revisioni.bat" (la dashboard si apre nel browser).
 Import mese:  copia il file immatricolazioni del mese nella cartella "import",
               poi doppio click su "Importa immatricolazioni.bat".
+
+EXPORT DELLA COLLEGA: salvare i file (C.C.F., Dekra, usato, immatricolazioni,
+              lead) nella cartella "in_arrivo". La dashboard li mostra in un banner
+              giallo con tipo e numero di righe: si conferma con "Importa" (o si
+              scarta) e compare il riepilogo. Nulla viene importato senza conferma.
+              I file lavorati vanno in in_arrivo\elaborati o in_arrivo\scartati.
 
 I TUOI DATI stanno nella cartella "dati" (database) e "liste" (excel generati):
 NON cancellarle e includile nei backup.
