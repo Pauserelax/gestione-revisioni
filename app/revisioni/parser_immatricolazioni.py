@@ -32,6 +32,7 @@ class RigaImmatricolazione:
     data_immatricolazione: date
     data_da_colonna: bool     # True se dalla colonna DATA IMM., False se dal nome file
     file: str
+    telaio_parziale: str = ""  # ultime cifre del telaio (il registro spesso non riporta il VIN intero)
 
 
 def _mese_da_nome(percorso: Path) -> date | None:
@@ -82,7 +83,10 @@ def leggi_file_immatricolazioni(percorso: Path) -> list[RigaImmatricolazione]:
             telaio = _testo(campo("TELAIO"))
             if not TARGA_RE.match(targa):
                 targa = ""
+            parziale = ""
             if not VIN_RE.match(telaio):
+                if re.fullmatch(r"[A-Z0-9]{6,16}", telaio):
+                    parziale = telaio
                 telaio = ""
             if not targa and not telaio:
                 continue
@@ -97,7 +101,7 @@ def leggi_file_immatricolazioni(percorso: Path) -> list[RigaImmatricolazione]:
                 cliente=cliente, targa=targa, telaio=telaio,
                 marca=_testo(campo("MARCA")), modello=_testo(campo("MODELLO")),
                 data_immatricolazione=data_imm, data_da_colonna=da_colonna,
-                file=percorso.name,
+                file=percorso.name, telaio_parziale=parziale,
             ))
     wb.close()
     return righe

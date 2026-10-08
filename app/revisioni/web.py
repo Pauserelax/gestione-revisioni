@@ -42,6 +42,8 @@ PAGINA = """<!DOCTYPE html>
   #banner-arrivo .file:first-of-type { border-top:none; }
   #banner-arrivo .info { flex:1; min-width:220px; }
   #banner-arrivo .avviso { color:#b3261e; font-size:12px; }
+  dialog#dlg-assegna { border:none; border-radius:12px; padding:20px 24px; width:min(560px,94vw); box-shadow:0 8px 30px rgba(0,0,0,.3); }
+  dialog#dlg-assegna::backdrop { background:rgba(0,0,0,.4); }
   dialog#dlg-riepilogo { border:none; border-radius:12px; padding:20px 24px; width:min(520px,94vw); box-shadow:0 8px 30px rgba(0,0,0,.3); }
   dialog#dlg-riepilogo::backdrop { background:rgba(0,0,0,.4); }
   dialog#dlg-riepilogo table { border-collapse:collapse; width:100%; margin:8px 0 14px; }
@@ -129,6 +131,19 @@ PAGINA = """<!DOCTYPE html>
   <button data-tab="aiuto">❓ Legenda</button>
 </nav>
 <div id="banner-arrivo"></div>
+<dialog id="dlg-assegna">
+  <h3 id="as-titolo">Cambia intestatario</h3>
+  <div id="as-auto" class="muted"></div>
+  <label style="display:block;font-size:12px;color:#555;margin-top:10px">Cerca nell'anagrafica clienti</label>
+  <input id="as-cerca" placeholder="Nome, telefono o targa… (min 3 caratteri)" autocomplete="off" style="width:100%;padding:8px 10px;border:1px solid #ccc;border-radius:6px">
+  <div id="as-risultati" style="max-height:240px;overflow:auto;margin:8px 0"></div>
+  <fieldset style="border:1px solid #ddd;border-radius:8px;padding:6px 12px 12px"><legend style="font-size:12px;font-weight:600;color:#23395d">Cliente non presente: inseriscilo</legend>
+    <input id="as-nome" placeholder="Nome e cognome / ragione sociale" style="width:100%;padding:8px 10px;border:1px solid #ccc;border-radius:6px;margin-bottom:6px">
+    <input id="as-tel" placeholder="Telefono (facoltativo)" style="width:100%;padding:8px 10px;border:1px solid #ccc;border-radius:6px">
+    <div style="margin-top:8px"><button onclick="assegnaANuovo()">＋ Crea cliente e assegna</button></div>
+  </fieldset>
+  <div style="margin-top:12px"><button onclick="document.getElementById('dlg-assegna').close()">Annulla</button></div>
+</dialog>
 <dialog id="dlg-riepilogo"><h3>✅ Importazione completata</h3><div id="riepilogo-corpo"></div>
   <button onclick="document.getElementById('dlg-riepilogo').close()">Chiudi</button></dialog>
 <dialog id="dlg-nuovo">
@@ -343,6 +358,7 @@ async function carica() {
   document.getElementById('k-recupero').textContent = r.da_recuperare;
   document.getElementById('k-lead').textContent = r.lead;
   await caricaChiamate();
+  if (document.getElementById('cerca-cliente').value.trim().length >= 3) eseguiCerca();
 }
 
 async function caricaChiamate() {
@@ -400,7 +416,9 @@ async function importaInArrivo(nome) {
   document.getElementById('riepilogo-corpo').innerHTML = '<p><b>' + esc(r.file) + '</b><br><span class="muted">' + esc(r.tipo) +
     '</span></p><table>' + r.metriche.map(m => '<tr><td>' + esc(m[0]) + '</td><td>' + m[1] + '</td></tr>').join('') + '</table>' +
     ((r.trasferiti || []).length ? '<p><b>Passaggi di proprietà</b> <span class="muted">(il veicolo è ora intestato al nuovo cliente)</span></p><table>' +
-      r.trasferiti.map(t => '<tr><td>' + esc(t.targa) + '</td><td style="text-align:left;font-weight:400">' + esc(t.da) + ' → <b>' + esc(t.a) + '</b></td></tr>').join('') + '</table>' : '') +
+      r.trasferiti.map(t => '<tr><td>' + esc(t.targa) + '</td><td style="text-align:left;font-weight:400">' + esc(t.da) + ' → <b>' + esc(t.a) + '</b> <button onclick="cambiaIntestatario(' + t.veicolo_id + ')">Cambia</button></td></tr>').join('') + '</table>' : '') +
+    ((r.non_spostati || []).length ? '<p><b>Intestatario non cambiato</b> <span class="muted">(esiste un dato più forte)</span></p><table>' +
+      r.non_spostati.map(t => '<tr><td>' + esc(t.targa) + '</td><td style="text-align:left;font-weight:400">resta ' + esc(t.da) + ' <span class="muted">(il file indica ' + esc(t.a) + ' — ' + esc(t.motivo) + ')</span></td></tr>').join('') + '</table>' : '') +
     ((r.duplicati_uniti || []).length ? '<p><b>Schede veicolo unite</b> <span class="muted">(stessa targa/telaio: lo storico è sul veicolo)</span></p><table>' +
       r.duplicati_uniti.map(t => '<tr><td>' + esc(t.targa || t.telaio) + '</td><td style="text-align:left;font-weight:400">' + esc(t.clienti.join(' / ')) + ' → <b>' + esc(t.intestatario) + '</b></td></tr>').join('') + '</table>' : '');
   document.getElementById('dlg-riepilogo').showModal();
@@ -562,6 +580,51 @@ async function segnaEsito(id, esito) {
   if (r.avviso_recupero) alert(r.avviso_recupero);
   carica();
 }
+let ASSEGNA = null;   // {veicolo_id} oppure {targa, telaio}
+async function assegnaVeicolo(corpo, forza) {
+  const r = await api('/api/assegna-veicolo', {...ASSEGNA, ...corpo, forza: !!forza});
+  if (r.avvertenza) { if (confirm(r.avvertenza)) return assegnaVeicolo(corpo, true); return; }
+  alert(r.messaggio || r.errore || 'Fatto.');
+  if (r.errore) return;
+  document.getElementById('dlg-assegna').close();
+  carica();
+}
+function cambiaIntestatario(veicoloId, etichetta = '') {
+  ASSEGNA = {veicolo_id: veicoloId};
+  document.getElementById('as-titolo').textContent = 'Cambia intestatario';
+  document.getElementById('as-auto').textContent = (etichetta ? 'Veicolo ' + etichetta + ': ' : '') + 'a chi lo assegni?';
+  document.getElementById('as-cerca').value = ''; document.getElementById('as-risultati').innerHTML = '';
+  document.getElementById('as-nome').value = ''; document.getElementById('as-tel').value = '';
+  document.getElementById('dlg-assegna').showModal();
+}
+let timerAs;
+document.getElementById('as-cerca').addEventListener('input', e => {
+  clearTimeout(timerAs);
+  timerAs = setTimeout(async () => {
+    const q = e.target.value.trim();
+    const box = document.getElementById('as-risultati');
+    if (q.length < 3) { box.innerHTML = ''; return; }
+    const r = await api('/api/cerca?q=' + encodeURIComponent(q));
+    box.innerHTML = r.clienti.slice(0, 25).map(c => `<div style="padding:4px 0;border-bottom:1px solid #eee">
+      <button onclick="assegnaVeicolo({cliente_id: ${c.id}})">Assegna</button>
+      <b>${esc(c.nome)}</b> <span class="muted">${esc(c.telefono)} · ${c.veicoli.length} veicoli</span></div>`).join('')
+      || '<div class="muted">Nessun cliente trovato: inseriscilo qui sotto.</div>';
+  }, 300);
+});
+function assegnaANuovo() {
+  assegnaVeicolo({nuovo_cliente: {nome: document.getElementById('as-nome').value, telefono: document.getElementById('as-tel').value}});
+}
+async function assegnaAuto(clienteId, nome) {
+  const id = prompt('Targa o telaio dell\\'auto da assegnare a ' + nome + ':'); if (!id) return;
+  const valore = id.trim().toUpperCase().replace(/\\s/g, '');
+  const corpo = {cliente_id: clienteId};
+  if (valore.length >= 15) corpo.telaio = valore; else corpo.targa = valore;
+  let r = await api('/api/assegna-veicolo', corpo);
+  if (r.avvertenza) { if (!confirm(r.avvertenza)) return; r = await api('/api/assegna-veicolo', {...corpo, forza: true}); }
+  if (r.errore && r.errore.includes('indica')) return;
+  alert(r.messaggio || r.errore || 'Fatto.');
+  carica();
+}
 async function revisioneFatta(id) {
   const oggi = new Date().toISOString().slice(0,10);
   const data = prompt('Data revisione (AAAA-MM-GG):', oggi);
@@ -702,18 +765,31 @@ async function togglePv(codice, escluso) { await api('/api/pv', {codice, escluso
 async function toggleFlotta(id, flotta) { await api('/api/flotta', {cliente_id: id, flotta}); caricaFiltri(); carica(); }
 
 let timerCerca;
-document.getElementById('cerca-cliente').addEventListener('input', e => {
+document.getElementById('cerca-cliente').addEventListener('input', () => {
   clearTimeout(timerCerca);
-  timerCerca = setTimeout(async () => {
-    const q = e.target.value.trim();
+  timerCerca = setTimeout(eseguiCerca, 300);
+});
+async function eseguiCerca() {
+  {
+    const q = document.getElementById('cerca-cliente').value.trim();
     if (q.length < 3) { document.getElementById('risultati-cerca').innerHTML = ''; return; }
     const r = await api('/api/cerca?q=' + encodeURIComponent(q));
     document.getElementById('risultati-cerca').innerHTML = (r.troncato ? '<div class="muted" style="margin-bottom:8px">⚠ Troppi risultati: mostro i primi 150. Aggiungi il nome, la targa o il telefono per restringere.</div>' : '') + r.clienti.map(c => `
       <div class="cliente-card">
         <b>${esc(c.nome)}</b> <span class="muted">${esc(c.telefono)} ${esc(c.email)}</span>
+        <button class="btn-tel" title="Correggi telefono" onclick="modificaTelefonoCliente(${c.id}, '${esc(c.telefono || '').replace(/'/g, '')}')">✏️</button>
+        <span class="azioni" style="display:inline-flex;gap:6px;margin-left:8px">
+          <button onclick="assegnaAuto(${c.id}, '${esc(c.nome).replace(/'/g, '')}')">🔁 Assegna auto (targa/telaio)</button>
+          <button onclick="nuovoVeicolo(${c.id}, '${esc(c.nome).replace(/'/g, '')}')">➕ Nuova auto</button>
+        </span>
         ${c.veicoli.map(v => `<div style="margin:6px 0 0 10px">
           ${v.attivo ? '🚗' : '⚪️'} ${esc((v.marca + ' ' + v.modello).trim())} ${esc(v.targa)} <span class="muted">${esc(v.telaio)}</span>
           ${v.scadenza ? '— revisione entro <b>' + v.scadenza + '</b>' : (v.archiviato ? '<span class="muted">(archiviato)</span>' : (v.attivo ? '' : '<span class="muted">(dismesso)</span>'))}
+          <span class="azioni" style="display:inline-flex;gap:6px;margin-left:8px">
+            <button onclick="cambiaIntestatario(${v.id}, '${esc(v.targa || v.telaio).replace(/'/g, '')}')">👤 Cambia intestatario</button>
+            ${v.attivo ? `<button onclick="revisioneFatta(${v.id})">Revisione fatta</button>
+            <button onclick="nonPossiede(${v.id})">Auto venduta</button>` : ''}
+          </span>
           ${v.eventi.map(ev => '<div class="muted" style="margin-left:22px">• ' + esc(ev) + '</div>').join('')}
         </div>`).join('')}
       </div>`).join('') + (r.lead.length ? '<h4 style="margin:14px 0 6px">🎯 Lead Tcar non nei nostri veicoli</h4>' + r.lead.map(l => `
@@ -722,8 +798,8 @@ document.getElementById('cerca-cliente').addEventListener('input', e => {
         <div style="margin:6px 0 0 10px">🎯 ${esc((l.marca + ' ' + l.modello).trim())} ${esc(l.targa)} <span class="muted">${esc(l.telaio)}</span>
           <div class="muted" style="margin-left:22px">• ${esc(l.campagna)} — ${esc(l.stato)} ${l.creazione ? '(' + esc(l.creazione) + ')' : ''}</div></div>
       </div>`).join('') : '') || '<div class="muted">Nessun risultato.</div>';
-  }, 300);
-});
+  }
+}
 
 const MESI_IT = ['gen','feb','mar','apr','mag','giu','lug','ago','set','ott','nov','dic'];
 function etichettaMese(iso) { return MESI_IT[parseInt(iso.slice(5,7),10)-1] + " '" + iso.slice(2,4); }
@@ -1177,6 +1253,8 @@ def crea_handler(percorso_db: Path):
                         else:
                             database.ignora_doppione(conn, dati.get("chiave", ""))
                             _json(self, {"ok": True, "messaggio": "Registrato: sono veicoli diversi."})
+                    elif self.path == "/api/assegna-veicolo":
+                        self._assegna_veicolo(conn, dati)
                     elif self.path == "/api/conflitti":
                         if dati.get("azione") == "tutti":
                             unite = database.unisci_veicoli_duplicati(conn)
@@ -1387,7 +1465,7 @@ def crea_handler(percorso_db: Path):
                 return _json(self, {"errore": "il nome è obbligatorio"}, 400)
             if not targa:
                 return _json(self, {"errore": "la targa è obbligatoria"}, 400)
-            if not imm and not rev:
+            if not imm and not rev and not database.trova_veicoli(conn, targa, telaio):
                 return _json(self, {"errore": "serve la data di immatricolazione o dell'ultima revisione"}, 400)
             if email and "@" not in email:
                 return _json(self, {"errore": "l'email non sembra valida"}, 400)
@@ -1396,14 +1474,6 @@ def crea_handler(percorso_db: Path):
                 data_rev = date.fromisoformat(rev) if rev else None
             except ValueError:
                 return _json(self, {"errore": "data non valida"}, 400)
-            # Veicolo già presente? Meglio non creare doppioni.
-            gia = None
-            if telaio:
-                gia = conn.execute("SELECT v.id, c.nome FROM veicoli v JOIN clienti c ON c.id = v.cliente_id WHERE v.telaio = ?", (telaio,)).fetchone()
-            if gia is None:
-                gia = conn.execute("SELECT v.id, c.nome FROM veicoli v JOIN clienti c ON c.id = v.cliente_id WHERE v.targa = ? AND v.attivo = 1 AND IFNULL(v.archiviato,0) = 0", (targa,)).fetchone()
-            if gia:
-                return _json(self, {"errore": f"Questo veicolo è già in archivio, intestato a {gia['nome']}: cercalo in 'Cerca cliente'."}, 409)
             telefono = None
             if (dati.get("telefono") or "").strip():
                 stato, numero, motivo = valuta_campo(dati["telefono"])
@@ -1417,14 +1487,20 @@ def crea_handler(percorso_db: Path):
                 "INSERT INTO clienti (nome, telefono, email, chiave_nome) VALUES (?, ?, ?, ?)",
                 (nome, telefono, email or None, database.chiave_nome(nome))).lastrowid
             conn.commit()
-            veicolo_id = database.inserisci_veicolo_manuale(
-                conn, cliente_id, targa, telaio or None,
-                (dati.get("marca") or "").strip().upper(), (dati.get("modello") or "").strip().upper(), data_imm)
-            if data_rev:
-                database.registra_revisione(conn, veicolo_id, data_rev, fonte="dichiarata dal cliente")
+            try:
+                esito = database.assegna_veicolo(
+                    conn, cliente_id, targa=targa, telaio=telaio or None,
+                    marca=(dati.get("marca") or "").strip().upper(),
+                    modello=(dati.get("modello") or "").strip().upper(),
+                    data_imm=data_imm, ultima_revisione=data_rev)
+            except ValueError as e:
+                return _json(self, {"errore": str(e)}, 400)
+            veicolo_id = esito["veicolo_id"]
             invalida()
             s = next((x for x in scadenze_cache(True) if x.veicolo_id == veicolo_id), None)
             msg = f"Cliente {nome} registrato."
+            if esito["da"]:
+                msg += f" Il veicolo era intestato a {esito['da']}: ora è suo."
             if s and s.scadenza:
                 msg += f" Prossima revisione entro il {s.scadenza.strftime('%d/%m/%Y')}."
             _json(self, {"ok": True, "messaggio": msg})
@@ -1435,20 +1511,65 @@ def crea_handler(percorso_db: Path):
                 return _json(self, {"errore": "targa obbligatoria"}, 400)
             imm = dati.get("imm") or ""
             rev = dati.get("ultima_revisione") or ""
-            if not imm and not rev:
+            if not imm and not rev and not database.trova_veicoli(conn, targa):
                 return _json(self, {"errore": "serve la data di immatricolazione o dell'ultima revisione"}, 400)
-            veicolo_id = database.inserisci_veicolo_manuale(
-                conn, dati["cliente_id"], targa, None,
-                (dati.get("marca") or "").upper(), (dati.get("modello") or "").upper(),
-                date.fromisoformat(imm) if imm else None)
-            if rev:
-                database.registra_revisione(conn, veicolo_id, date.fromisoformat(rev), fonte="dichiarata dal cliente")
+            try:
+                esito = database.assegna_veicolo(
+                    conn, dati["cliente_id"], targa=targa,
+                    marca=(dati.get("marca") or "").upper(), modello=(dati.get("modello") or "").upper(),
+                    data_imm=date.fromisoformat(imm) if imm else None,
+                    ultima_revisione=date.fromisoformat(rev) if rev else None)
+            except ValueError as e:
+                return _json(self, {"errore": str(e)}, 400)
             invalida()
-            s = next((x for x in scadenze_cache(True) if x.veicolo_id == veicolo_id), None)
-            msg = "Veicolo registrato."
+            s = next((x for x in scadenze_cache(True) if x.veicolo_id == esito["veicolo_id"]), None)
+            msg = "Veicolo registrato." if esito["creato"] else f"Veicolo già in archivio (era di {esito['da'] or 'questo cliente'}): ora è intestato a questo cliente."
             if s and s.scadenza:
                 msg += f" Prossima revisione entro il {s.scadenza.strftime('%d/%m/%Y')}."
             _json(self, {"ok": True, "messaggio": msg})
+
+        def _assegna_veicolo(self, conn, dati):
+            """Assegna un veicolo (id, targa o telaio) a un cliente esistente o nuovo."""
+            targa = (dati.get("targa") or "").strip().upper().replace(" ", "")
+            telaio = (dati.get("telaio") or "").strip().upper().replace(" ", "")
+            veicolo_id = dati.get("veicolo_id")
+            esistenti = database.trova_veicoli(conn, targa, telaio) if (targa or telaio) else []
+            if veicolo_id:
+                esistenti = esistenti or conn.execute(
+                    "SELECT v.*, c.nome AS cliente_nome FROM veicoli v JOIN clienti c ON c.id = v.cliente_id WHERE v.id = ?",
+                    (veicolo_id,)).fetchall()
+            cliente_id = dati.get("cliente_id")
+            nuovo = dati.get("nuovo_cliente") or {}
+            if not cliente_id:
+                nome = " ".join((nuovo.get("nome") or "").split()).upper()
+                if not nome:
+                    return _json(self, {"errore": "scegli un cliente o indica il nome del nuovo"}, 400)
+                if conn.execute("SELECT 1 FROM clienti WHERE nome = ?", (nome,)).fetchone() and not dati.get("forza"):
+                    return _json(self, {"avvertenza": f"Esiste già un cliente {nome}: cercalo e sceglilo dall'elenco. Se è un omonimo, conferma per crearne uno nuovo."})
+            correnti = {e["cliente_id"] for e in esistenti}
+            if esistenti and (cliente_id not in correnti) and not dati.get("forza"):
+                attuale = ", ".join(sorted({e["cliente_nome"] for e in esistenti}))
+                return _json(self, {"avvertenza": f"Il veicolo risulta intestato a {attuale}. Lo assegno al nuovo cliente?"})
+            if not cliente_id:
+                cliente_id = conn.execute(
+                    "INSERT INTO clienti (nome, telefono, chiave_nome) VALUES (?, ?, ?)",
+                    (nome, (nuovo.get("telefono") or "").strip() or None, database.chiave_nome(nome))).lastrowid
+                conn.commit()
+            try:
+                imm = dati.get("imm") or ""
+                rev = dati.get("ultima_revisione") or ""
+                esito = database.assegna_veicolo(
+                    conn, cliente_id, targa=targa or None, telaio=telaio or None, veicolo_id=veicolo_id,
+                    marca=(dati.get("marca") or "").upper(), modello=(dati.get("modello") or "").upper(),
+                    data_imm=date.fromisoformat(imm) if imm else None,
+                    ultima_revisione=date.fromisoformat(rev) if rev else None)
+            except ValueError as e:
+                return _json(self, {"errore": str(e)}, 400)
+            invalida()
+            nome_cliente = conn.execute("SELECT nome FROM clienti WHERE id = ?", (cliente_id,)).fetchone()["nome"]
+            msg = (f"Veicolo creato e intestato a {nome_cliente}." if esito["creato"]
+                   else f"Veicolo intestato a {nome_cliente}" + (f" (prima: {esito['da']})." if esito["da"] else "."))
+            _json(self, {"ok": True, "messaggio": msg, "veicolo_id": esito["veicolo_id"]})
 
         @staticmethod
         def _cerca_lead(conn, q):
@@ -1512,6 +1633,7 @@ def crea_handler(percorso_db: Path):
                     elif v["file_origine"]:
                         eventi.append(f"fonte dati: {v['file_origine']}")
                     veicoli.append({
+                        "id": v["id"],
                         "marca": v["marca"] or "", "modello": v["modello"] or "",
                         "targa": v["targa"] or "", "telaio": v["telaio"] or "",
                         "attivo": bool(v["attivo"]) and not v["archiviato"],
@@ -1519,7 +1641,7 @@ def crea_handler(percorso_db: Path):
                         "scadenza": s.scadenza.strftime("%d/%m/%Y") if s and s.scadenza and v["attivo"] and not v["archiviato"] else "",
                         "eventi": eventi,
                     })
-                out.append({"nome": c["nome"], "telefono": c["telefono"] or "",
+                out.append({"id": c["id"], "nome": c["nome"], "telefono": c["telefono"] or "",
                             "email": c["email"] or "", "veicoli": veicoli})
             return out, troncato
 

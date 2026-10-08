@@ -264,6 +264,17 @@ def _migra_importazione(conn: sqlite3.Connection) -> None:
             ultimo_file = file_origine
             WHERE file_origine IS NOT NULL AND file_origine != 'inserimento manuale'""")
         conn.commit()
+    colonne = {r["name"] for r in conn.execute("PRAGMA table_info(veicoli)")}
+    if "prop_fonte" not in colonne:
+        # Da dove arriva l'intestatario attuale: usato > manuale > altro (vedi RANGO_FONTE).
+        conn.execute("ALTER TABLE veicoli ADD COLUMN prop_fonte TEXT")
+        conn.execute("ALTER TABLE veicoli ADD COLUMN prop_data TEXT")
+        conn.executemany(
+            "UPDATE veicoli SET prop_fonte = ?, prop_data = ? WHERE id = ?",
+            [(fonte_proprieta(r["ultimo_file"] or r["file_origine"]),
+              data_dato(r["ultimo_file"] or r["file_origine"], r["data_ordine"]), r["id"])
+             for r in conn.execute("SELECT id, file_origine, ultimo_file, data_ordine FROM veicoli")])
+        conn.commit()
     colonne_clienti = {r["name"] for r in conn.execute("PRAGMA table_info(clienti)")}
     if "importato_at" not in colonne_clienti:
         conn.execute("ALTER TABLE clienti ADD COLUMN importato_at TEXT")
@@ -311,23 +322,25 @@ def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origi
         )
     nuovi = aggiornati = 0
     trasferiti: list[dict] = []
+    non_spostati: list[dict] = []
     toccati: set[int] = set()
     adesso = datetime.now().isoformat(timespec="seconds")
     for r in righe:
         cliente_id = _trova_o_crea_cliente(conn, r.ragione_sociale, r.telefono or None, None)
 
         esistente = conn.execute(
-            "SELECT id, fonte_data, cliente_id, targa, telaio FROM veicoli WHERE telaio = ?", (r.telaio,)
+            "SELECT * FROM veicoli WHERE telaio = ?", (r.telaio,)
         ).fetchone()
         if esistente:
-            _passa_di_proprietario(conn, esistente, cliente_id, trasferiti, file_origine)
+            _passa_di_proprietario(conn, esistente, cliente_id, trasferiti, file_origine,
+                                   data_dato(file_origine, _iso(r.data_ordine)), non_spostati)
             toccati.add(esistente["id"])
             conn.execute(
                 """UPDATE veicoli SET marca=?, modello=?, versione=?, serie=?, punto_vendita=?,
-                   cliente_id=?, data_ordine=?, documento_acquisto=?, listino=?, file_origine=?
+                   data_ordine=?, documento_acquisto=?, listino=?, file_origine=?
                    WHERE id=?""",
                 (r.marca, r.modello, r.versione, r.serie, r.punto_vendita,
-                 cliente_id, _iso(r.data_ordine), r.documento_acquisto, r.listino,
+                 _iso(r.data_ordine), r.documento_acquisto, r.listino,
                  file_origine, esistente["id"]),
             )
             # La data di immatricolazione si aggiorna solo se la fonte nuova è
@@ -349,6 +362,8 @@ def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origi
                  r.documento_acquisto, r.listino, file_origine),
             ).lastrowid
             toccati.add(nuovo_id)
+            _imposta_proprieta(conn, nuovo_id, fonte_proprieta(file_origine),
+                               data_dato(file_origine, _iso(r.data_ordine)))
             nuovi += 1
 
     _timbra_import(conn, toccati, file_origine, adesso)
@@ -359,7 +374,8 @@ def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origi
     )
     conn.commit()
     return {"righe": len(righe), "nuovi": nuovi, "aggiornati": aggiornati,
-            "trasferiti": trasferiti, "duplicati_uniti": unisci_veicoli_duplicati(conn, adesso)}
+            "trasferiti": trasferiti, "non_spostati": non_spostati,
+            "duplicati_uniti": unisci_veicoli_duplicati(conn, adesso)}
 
 
 # Affidabilità delle fonti della data di immatricolazione: una fonte più
@@ -450,29 +466,69 @@ def _trova_o_crea_cliente(conn: sqlite3.Connection, nome: str, telefono: str | N
     ).lastrowid
 
 
+RANGO_FONTE = {"altro": 1, "manuale": 2, "usato": 3}
+
+
+def fonte_proprieta(file: str | None) -> str:
+    """Peso della fonte che stabilisce l'intestatario: il file usato è
+    l'aggiornamento finale dei proprietari, poi viene l'assegnazione manuale
+    dell'operatore, poi tutti gli altri file."""
+    nome = (file or "").upper()
+    if nome == "INSERIMENTO MANUALE":
+        return "manuale"
+    return "usato" if "USATO" in nome else "altro"
+
+
+def _rango(fonte: str | None, data: str | None) -> tuple:
+    return (RANGO_FONTE.get(fonte or "altro", 1), data or "")
+
+
+def _imposta_proprieta(conn: sqlite3.Connection, veicolo_id: int, fonte: str, data: str) -> None:
+    conn.execute("UPDATE veicoli SET prop_fonte = ?, prop_data = ? WHERE id = ?", (fonte, data, veicolo_id))
+
+
 def _passa_di_proprietario(conn: sqlite3.Connection, veicolo, cliente_id: int, trasferiti: list,
-                           file_origine: str = "") -> None:
-    """Il file indica un cliente diverso dall'intestatario attuale: il file più
-    recente vince, il veicolo passa al nuovo cliente e torna attivo (il vecchio
-    proprietario resta nello storico delle revisioni e dei contatti)."""
+                           file_origine: str = "", data_fonte: str = "", non_spostati: list | None = None) -> bool:
+    """Il file indica un cliente: se è diverso dall'intestatario attuale il veicolo
+    passa al nuovo, ma solo se la fonte ha almeno lo stesso peso di quella che
+    aveva stabilito l'intestatario (usato > manuale > altro; a pari peso, la data
+    del dato). Il vecchio proprietario resta nello storico di revisioni e contatti.
+    Ritorna True se dopo la chiamata l'intestatario coincide con il cliente del file."""
+    fonte = fonte_proprieta(file_origine)
+    nuovo_rango = _rango(fonte, data_fonte)
+    attuale = _rango(veicolo["prop_fonte"], veicolo["prop_data"])
     if veicolo["cliente_id"] == cliente_id:
-        return
+        if nuovo_rango >= attuale:
+            _imposta_proprieta(conn, veicolo["id"], fonte, data_fonte)
+        return True
     vecchio = conn.execute("SELECT nome FROM clienti WHERE id = ?", (veicolo["cliente_id"],)).fetchone()
     nuovo = conn.execute("SELECT nome FROM clienti WHERE id = ?", (cliente_id,)).fetchone()
-    conn.execute("UPDATE veicoli SET cliente_id = ?, attivo = 1 WHERE id = ?", (cliente_id, veicolo["id"]))
+    voce = {"veicolo_id": veicolo["id"], "targa": veicolo["targa"] or veicolo["telaio"] or "",
+            "da": vecchio["nome"] if vecchio else "", "a": nuovo["nome"] if nuovo else ""}
+    if nuovo_rango < attuale:
+        if non_spostati is not None:
+            motivo = "assegnato a mano" if veicolo["prop_fonte"] == "manuale" else (
+                "da file usato" if veicolo["prop_fonte"] == "usato" else "dato più recente già presente")
+            non_spostati.append({**voce, "motivo": motivo})
+        return False
+    conn.execute("UPDATE veicoli SET cliente_id = ?, attivo = 1, prop_fonte = ?, prop_data = ? WHERE id = ?",
+                 (cliente_id, fonte, data_fonte, veicolo["id"]))
     conn.execute(
         "INSERT INTO passaggi_proprieta (veicolo_id, da_cliente_id, a_cliente_id, data, fonte) VALUES (?, ?, ?, ?, ?)",
         (veicolo["id"], veicolo["cliente_id"], cliente_id,
          datetime.now().isoformat(timespec="seconds"), file_origine))
-    trasferiti.append({"targa": veicolo["targa"] or veicolo["telaio"] or "",
-                       "da": vecchio["nome"] if vecchio else "", "a": nuovo["nome"] if nuovo else ""})
+    trasferiti.append(voce)
+    return True
 
 
 def importa_storico(conn: sqlite3.Connection, righe, file_origine: str) -> dict:
     """Importa le righe del parser storico con dedup su telaio/targa/cliente."""
     nuovi = aggiornati = revisioni = feedbacks = dismessi = 0
     trasferiti: list[dict] = []
+    non_spostati: list[dict] = []
     toccati: set[int] = set()
+    data_file = data_dato(file_origine)
+    fonte_file = fonte_proprieta(file_origine)
     adesso = datetime.now().isoformat(timespec="seconds")
     for r in righe:
         cliente_id = _trova_o_crea_cliente(conn, r.cliente, r.telefoni[0] if r.telefoni else None, r.email or None)
@@ -495,10 +551,11 @@ def importa_storico(conn: sqlite3.Connection, righe, file_origine: str) -> dict:
                  _iso(r.data_immatricolazione), "storico" if r.data_immatricolazione else "sconosciuta",
                  file_origine),
             ).lastrowid
+            _imposta_proprieta(conn, veicolo_id, fonte_file, data_file)
             nuovi += 1
         else:
             veicolo_id = veicolo["id"]
-            _passa_di_proprietario(conn, veicolo, cliente_id, trasferiti, file_origine)
+            _passa_di_proprietario(conn, veicolo, cliente_id, trasferiti, file_origine, data_file, non_spostati)
             modifiche = {}
             if r.targa and not veicolo["targa"]:
                 modifiche["targa"] = r.targa
@@ -562,7 +619,8 @@ def importa_storico(conn: sqlite3.Connection, righe, file_origine: str) -> dict:
     conn.commit()
     return {"righe": len(righe), "nuovi": nuovi, "aggiornati": aggiornati,
             "revisioni": revisioni, "feedback": feedbacks, "dismessi": dismessi,
-            "trasferiti": trasferiti, "duplicati_uniti": unisci_veicoli_duplicati(conn, adesso)}
+            "trasferiti": trasferiti, "non_spostati": non_spostati,
+            "duplicati_uniti": unisci_veicoli_duplicati(conn, adesso)}
 
 
 def importa_dekra(conn: sqlite3.Connection, righe, file_origine: str) -> dict:
@@ -831,6 +889,70 @@ def importa_lead_tcar(conn: sqlite3.Connection, leads, file_origine: str) -> dic
     return {"lead": len(leads), "match": match, "arricchiti": arricchiti}
 
 
+def _marca_compatibile(a: str | None, b: str | None) -> bool:
+    ma, mb = (a or "").upper(), (b or "").upper()
+    if not ma or not mb:
+        return True
+    for gruppo in MARCHE_EQUIVALENTI.values():
+        if ma in gruppo and mb in gruppo:
+            return True
+    return ma == mb
+
+
+def _veicolo_da_telaio_parziale(conn: sqlite3.Connection, parziale: str, marca: str | None):
+    """Il VIN che finisce con le cifre del registro, se è uno solo (e di marca compatibile)."""
+    if len(parziale or "") < 6:
+        return None
+    candidati = [v for v in conn.execute("SELECT * FROM veicoli WHERE telaio LIKE ?", ("%" + parziale,))
+                 if _marca_compatibile(v["marca"], marca)]
+    return candidati[0] if len(candidati) == 1 else None
+
+
+def riaggancia_telai_parziali(conn: sqlite3.Connection, righe) -> dict:
+    """Per le righe del registro con targa + ultime cifre del telaio: collega la
+    targa alla scheda del VIN e unisce l'eventuale scheda a sola targa già
+    creata da un import precedente."""
+    esito = {"righe": 0, "targhe_aggiunte": 0, "schede_unite": 0, "non_univoche": 0}
+    # la stessa targa scritta su telai diversi nel registro è un errore di battitura:
+    # non si sa quale sia giusto, quindi non si collega a nessuno
+    suffissi: dict[str, set] = {}
+    for r in righe:
+        if getattr(r, "telaio_parziale", "") and r.targa:
+            suffissi.setdefault(_norm_id(r.targa), set()).add(r.telaio_parziale)
+    for r in righe:
+        if not (getattr(r, "telaio_parziale", "") and r.targa):
+            continue
+        esito["righe"] += 1
+        if len(suffissi[_norm_id(r.targa)]) > 1:
+            esito["non_univoche"] += 1
+            continue
+        vin = _veicolo_da_telaio_parziale(conn, r.telaio_parziale, r.marca)
+        if vin is None:
+            esito["non_univoche"] += 1
+            continue
+        targa = _norm_id(r.targa)
+        if vin["targa"] and _norm_id(vin["targa"]) != targa:
+            continue   # targa già diversa: non si tocca
+        altri = [x["id"] for x in conn.execute(
+            "SELECT id FROM veicoli WHERE id != ? AND UPPER(REPLACE(REPLACE(IFNULL(targa,''),' ',''),'-','')) = ?",
+            (vin["id"], targa))]
+        if any(conn.execute("SELECT telaio FROM veicoli WHERE id = ?", (i,)).fetchone()["telaio"]
+               and _norm_id(conn.execute("SELECT telaio FROM veicoli WHERE id = ?", (i,)).fetchone()["telaio"]) != _norm_id(vin["telaio"])
+               for i in altri):
+            esito["non_univoche"] += 1   # la targa è già su un altro telaio
+            continue
+        if not vin["targa"] and not altri:
+            conn.execute("UPDATE veicoli SET targa = ? WHERE id = ?", (r.targa, vin["id"]))
+            esito["targhe_aggiunte"] += 1
+        elif altri:
+            if not vin["targa"]:
+                conn.execute("UPDATE veicoli SET targa = ? WHERE id = ?", (r.targa, vin["id"]))
+            if fondi_gruppo_veicoli(conn, [vin["id"], *altri]):
+                esito["schede_unite"] += 1
+    conn.commit()
+    return esito
+
+
 def importa_immatricolazioni(conn: sqlite3.Connection, righe, file_origine: str) -> dict:
     """Aggiorna le date di immatricolazione (fonte autorevole: registro del
     collega). Match per telaio, poi targa, poi cliente+marca (candidato unico).
@@ -840,11 +962,20 @@ def importa_immatricolazioni(conn: sqlite3.Connection, righe, file_origine: str)
     e restituite per il report."""
     esiti = {"righe": 0, "match_telaio": 0, "match_targa": 0, "match_cliente": 0,
              "nuovi": 0, "date_aggiornate": 0, "targhe_aggiunte": 0, "divergenze": []}
+    plate_suffissi: dict[str, set] = {}
+    for r in righe:
+        if getattr(r, "telaio_parziale", "") and r.targa:
+            plate_suffissi.setdefault(r.targa, set()).add(r.telaio_parziale)
     for r in righe:
         esiti["righe"] += 1
         veicolo = None
         if r.telaio:
             veicolo = conn.execute("SELECT * FROM veicoli WHERE telaio = ?", (r.telaio,)).fetchone()
+            if veicolo:
+                esiti["match_telaio"] += 1
+        if (veicolo is None and getattr(r, "telaio_parziale", "")
+                and len(plate_suffissi.get(r.targa, ())) <= 1):
+            veicolo = _veicolo_da_telaio_parziale(conn, r.telaio_parziale, r.marca)
             if veicolo:
                 esiti["match_telaio"] += 1
         if veicolo is None and r.targa:
@@ -873,6 +1004,8 @@ def importa_immatricolazioni(conn: sqlite3.Connection, righe, file_origine: str)
                 (r.telaio or None, r.targa or None, r.marca, r.modello, cliente_id,
                  r.data_immatricolazione.isoformat(), r.file),
             )
+            _imposta_proprieta(conn, conn.execute("SELECT last_insert_rowid()").fetchone()[0],
+                               fonte_proprieta(r.file), data_dato(r.file))
             esiti["nuovi"] += 1
             continue
 
@@ -1280,16 +1413,21 @@ def data_dato(file: str | None, data_ordine: str | None = None) -> str:
         return (data_ordine or "")[:7]
     anni = re_mod.findall(r"20\d\d", nome)
     if not anni:
+        corti = re_mod.findall(r"_(\d{2})_+(\d{2})\b", nome)   # es. usato_01_09_26 al 30_09__26
+        if corti and 1 <= int(corti[-1][0]) <= 12:
+            return f"20{corti[-1][1]}-{corti[-1][0]}"
         return ""
     mesi = [n for k, n in _MESI.items() if k in nome]
     return f"{anni[-1]}-{(max(mesi) if mesi else 12):02d}"
 
 
 def _chiave_recente(r, prioritario_at: str | None = None):
-    """Ordina le schede dalla più recente: prima quelle appena importate, poi per
-    data del dato, poi per data di import, poi per id."""
-    return (1 if prioritario_at and r["importato_at"] == prioritario_at else 0,
-            data_dato(r["ultimo_file"] or r["file_origine"], r["data_ordine"]),
+    """Ordina le schede dalla più autorevole: peso della fonte (usato > manuale >
+    altro), data del dato, appena importata, data di import, id."""
+    fonte = r["prop_fonte"] or fonte_proprieta(r["ultimo_file"] or r["file_origine"])
+    data = r["prop_data"] or data_dato(r["ultimo_file"] or r["file_origine"], r["data_ordine"])
+    return (RANGO_FONTE.get(fonte, 1), data,
+            1 if prioritario_at and r["importato_at"] == prioritario_at else 0,
             r["importato_at"] or "", r["id"])
 
 
@@ -1300,7 +1438,7 @@ def gruppi_veicoli_duplicati(conn: sqlite3.Connection) -> list[dict]:
     ignorati = {r["chiave"] for r in conn.execute("SELECT chiave FROM conflitti_ignorati")}
     righe = conn.execute(
         """SELECT v.id, v.telaio, v.targa, v.marca, v.modello, v.attivo, v.importato_at,
-                  v.ultimo_file, v.file_origine, v.data_ordine,
+                  v.ultimo_file, v.file_origine, v.data_ordine, v.prop_fonte, v.prop_data,
                   IFNULL(v.ultimo_file, v.file_origine) AS file, c.id AS cliente_id, c.nome, c.telefono
            FROM veicoli v JOIN clienti c ON c.id = v.cliente_id
            WHERE IFNULL(v.targa,'') != '' OR IFNULL(v.telaio,'') != ''"""
@@ -1402,11 +1540,12 @@ def fondi_gruppo_veicoli(conn: sqlite3.Connection, ids: list[int], prioritario_a
         """UPDATE veicoli SET telaio = ?, targa = ?, marca = ?, modello = ?, versione = ?, serie = ?,
            punto_vendita = ?, data_ordine = ?, documento_acquisto = ?, listino = ?,
            data_immatricolazione = ?, fonte_data = ?, cliente_id = ?, attivo = ?,
-           archiviato = ?, importato_at = ?, ultimo_file = ? WHERE id = ?""",
+           archiviato = ?, importato_at = ?, ultimo_file = ?, prop_fonte = ?, prop_data = ? WHERE id = ?""",
         (valori["telaio"], valori["targa"], valori["marca"], valori["modello"], valori["versione"],
          valori["serie"], valori["punto_vendita"], valori["data_ordine"], valori["documento_acquisto"],
          valori["listino"], miglior_imm, miglior_fonte, recente["cliente_id"], recente["attivo"],
-         min(r["archiviato"] or 0 for r in righe), recente["importato_at"], recente["ultimo_file"], sid),
+         min(r["archiviato"] or 0 for r in righe), recente["importato_at"], recente["ultimo_file"],
+         recente["prop_fonte"], recente["prop_data"], sid),
     )
     if len(clienti_coinvolti) > 1:
         precedenti = [r for r in righe if r["cliente_id"] != recente["cliente_id"]]
@@ -1434,6 +1573,77 @@ def unisci_veicoli_duplicati(conn: sqlite3.Connection, prioritario_at: str | Non
             unite.append(esito)
     conn.commit()
     return unite
+
+
+def trova_veicoli(conn: sqlite3.Connection, targa: str | None = None, telaio: str | None = None) -> list:
+    """Schede che corrispondono a targa o telaio (confronto senza spazi/trattini)."""
+    t, v = _norm_id(targa), _norm_id(telaio)
+    if not t and not v:
+        return []
+    norm = "UPPER(REPLACE(REPLACE(REPLACE(IFNULL({c},''),' ',''),'-',''),'.',''))"
+    clausole, params = [], []
+    if t:
+        clausole.append(norm.format(c="v.targa") + " = ?")
+        params.append(t)
+    if v:
+        clausole.append(norm.format(c="v.telaio") + " = ?")
+        params.append(v)
+    return conn.execute(
+        f"""SELECT v.*, c.nome AS cliente_nome FROM veicoli v JOIN clienti c ON c.id = v.cliente_id
+            WHERE {" OR ".join(clausole)}""", params).fetchall()
+
+
+def assegna_veicolo(conn: sqlite3.Connection, cliente_id: int, targa: str | None = None,
+                    telaio: str | None = None, veicolo_id: int | None = None, marca: str = "",
+                    modello: str = "", data_imm: date | None = None,
+                    ultima_revisione: date | None = None) -> dict:
+    """Assegna a mano un veicolo (per id, targa o telaio) al cliente indicato.
+    Se esistono più schede dello stesso veicolo le fonde; se non esiste lo crea.
+    L'assegnazione manuale pesa più di un file normale, meno di un file usato.
+    La storia del veicolo (revisioni, contatti) resta sul veicolo."""
+    if veicolo_id:
+        righe = conn.execute("SELECT v.*, c.nome AS cliente_nome FROM veicoli v JOIN clienti c ON c.id = v.cliente_id WHERE v.id = ?",
+                             (veicolo_id,)).fetchall()
+        if righe:
+            targa = targa or righe[0]["targa"]
+            telaio = telaio or righe[0]["telaio"]
+            righe = trova_veicoli(conn, targa, telaio) or righe
+    else:
+        righe = trova_veicoli(conn, targa, telaio)
+    adesso = datetime.now().isoformat(timespec="seconds")
+    oggi_mese = adesso[:7]
+    if not righe:
+        if not (targa or telaio):
+            raise ValueError("indica targa o telaio")
+        nuovo_id = inserisci_veicolo_manuale(conn, cliente_id, (targa or "").upper().replace(" ", "") or None,
+                                             (telaio or "").upper().replace(" ", "") or None,
+                                             marca, modello, data_imm)
+        if ultima_revisione:
+            registra_revisione(conn, nuovo_id, ultima_revisione, fonte="dichiarata dal cliente")
+        _imposta_proprieta(conn, nuovo_id, "manuale", oggi_mese)
+        conn.commit()
+        return {"veicolo_id": nuovo_id, "creato": True, "da": None}
+    ids = [r["id"] for r in righe]
+    if len(ids) > 1:
+        if not fondi_gruppo_veicoli(conn, ids):
+            raise ValueError("le schede hanno telai diversi: verifica in Filtri → Veicoli duplicati")
+        righe = trova_veicoli(conn, targa, telaio)
+    v = righe[0]
+    da = v["cliente_nome"]
+    conn.execute("UPDATE veicoli SET cliente_id = ?, attivo = 1, archiviato = 0, prop_fonte = 'manuale', prop_data = ? WHERE id = ?",
+                 (cliente_id, oggi_mese, v["id"]))
+    if targa and not v["targa"]:
+        conn.execute("UPDATE veicoli SET targa = ? WHERE id = ?", (targa.upper().replace(" ", ""), v["id"]))
+    if telaio and not v["telaio"]:
+        conn.execute("UPDATE veicoli SET telaio = ? WHERE id = ?", (telaio.upper().replace(" ", ""), v["id"]))
+    if v["cliente_id"] != cliente_id:
+        conn.execute(
+            "INSERT INTO passaggi_proprieta (veicolo_id, da_cliente_id, a_cliente_id, data, fonte) VALUES (?, ?, ?, ?, 'operatore')",
+            (v["id"], v["cliente_id"], cliente_id, adesso))
+    if ultima_revisione:
+        registra_revisione(conn, v["id"], ultima_revisione, fonte="dichiarata dal cliente")
+    conn.commit()
+    return {"veicolo_id": v["id"], "creato": False, "da": da if v["cliente_id"] != cliente_id else None}
 
 
 def risolvi_duplicato(conn: sqlite3.Connection, ids: list[int], azione: str) -> str:

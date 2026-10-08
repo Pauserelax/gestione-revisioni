@@ -127,6 +127,25 @@ def cmd_importa_immatricolazioni(args) -> None:
         print(f"Date 'stimate' residue azzerate: {stimate} (meglio nessuna data che una sbagliata).")
 
 
+def cmd_riaggancia_telai(args) -> None:
+    """Rilegge il registro immatricolazioni e collega le targhe ai telai completi
+    usando le ultime cifre del telaio; unisce le schede doppie che ne risultano."""
+    from .parser_immatricolazioni import leggi_file_immatricolazioni, trova_file
+    percorso = Path(args.percorso)
+    files = trova_file(percorso) if percorso.is_dir() else [percorso]
+    if not files:
+        sys.exit("Nessun file .xlsx trovato.")
+    conn = database.apri_db(Path(args.db))
+    tutte = []
+    for f in files:
+        tutte.extend(leggi_file_immatricolazioni(f))
+    tot = database.riaggancia_telai_parziali(conn, tutte)
+    unite = database.unisci_veicoli_duplicati(conn)
+    print(f"Righe con ultime cifre del telaio: {tot['righe']} — targhe collegate ai telai: {tot['targhe_aggiunte']} — "
+          f"schede doppie unite: {tot['schede_unite']} — non univoche (non toccate): {tot['non_univoche']}")
+    print(f"Altri duplicati per targa/telaio uniti: {len(unite)}")
+
+
 def cmd_importa_dekra(args) -> None:
     from .parser_dekra import leggi_pdf_dekra, trova_file_dekra
     percorso = Path(args.percorso)
@@ -594,6 +613,10 @@ def main(argv=None) -> None:
     p = sub.add_parser("importa-immatricolazioni", help="Importa il registro immatricolazioni del collega (date autorevoli)")
     p.add_argument("percorso", help="Cartella (ricorsiva) o file singolo")
     p.set_defaults(func=cmd_importa_immatricolazioni)
+
+    p = sub.add_parser("riaggancia-telai", help="Collega targhe e telai dal registro immatricolazioni (ultime cifre del telaio)")
+    p.add_argument("percorso", help="Cartella (ricorsiva) o file singolo")
+    p.set_defaults(func=cmd_riaggancia_telai)
 
     p = sub.add_parser("importa-dekra", help="Importa l'export PDF del portale Dekra (revisioni fatte in officina)")
     p.add_argument("percorso", help="File PDF o cartella")
