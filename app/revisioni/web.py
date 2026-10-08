@@ -241,9 +241,10 @@ PAGINA = """<!DOCTYPE html>
     <h3 style="margin:6px 0">🚗 Sospetti doppioni veicolo (telaio da una fonte, targa da un'altra)</h3>
     <div class="muted" style="margin-bottom:6px">Stesso cliente (a meno di grafie diverse), stesso mese di immatricolazione: probabilmente è un veicolo solo. Unendoli, telaio, targa e telefono si ricompongono.</div>
     <table id="tabella-doppioni"><thead><tr><th>Cliente</th><th>Scheda con telaio</th><th>Scheda con targa</th><th>Azioni</th></tr></thead><tbody></tbody></table>
-    <h3 style="margin:22px 0 6px">🔁 Stessa targa su due clienti (passaggio di proprietà?)</h3>
-    <div class="muted" style="margin-bottom:6px">La stessa targa risulta attiva su due intestatari. Di norma il più recente per data di importazione è il nuovo proprietario: "Passaggio" lo conferma, il vecchio finisce in Da recuperare con lo storico intatto. Se i due nomi sono la stessa persona, usa "Stessa persona".</div>
-    <table id="tabella-conflitti"><thead><tr><th>Targa</th><th>Intestatari (data import — file)</th><th>Azioni</th></tr></thead><tbody></tbody></table>
+    <h3 style="margin:22px 0 6px">🚗 Veicoli duplicati (stessa targa o stesso telaio)</h3>
+    <div class="muted" style="margin-bottom:6px">Lo stesso veicolo compare in più schede, anche con clienti diversi. Unendole resta una scheda sola: revisioni e storico seguono il veicolo, l'intestatario è quello dell'import più recente. I nuovi import li uniscono già da soli; qui trovi quelli arrivati prima.</div>
+    <div style="margin-bottom:8px"><button id="btn-unisci-tutti" onclick="unisciTuttiDuplicati()">🔗 Unisci tutti i duplicati sicuri</button></div>
+    <table id="tabella-conflitti"><thead><tr><th>Veicolo</th><th>Schede (intestatario — data import — file)</th><th>Azioni</th></tr></thead><tbody></tbody></table>
   </section>
   <section id="tab-cerca" style="display:none">
     <div class="filtri"><input type="search" id="cerca-cliente" placeholder="Nome, telefono, targa o telaio… (min 3 caratteri)"></div>
@@ -405,7 +406,9 @@ async function importaInArrivo(nome) {
   document.getElementById('riepilogo-corpo').innerHTML = '<p><b>' + esc(r.file) + '</b><br><span class="muted">' + esc(r.tipo) +
     '</span></p><table>' + r.metriche.map(m => '<tr><td>' + esc(m[0]) + '</td><td>' + m[1] + '</td></tr>').join('') + '</table>' +
     ((r.trasferiti || []).length ? '<p><b>Passaggi di proprietà</b> <span class="muted">(il veicolo è ora intestato al nuovo cliente)</span></p><table>' +
-      r.trasferiti.map(t => '<tr><td>' + esc(t.targa) + '</td><td style="text-align:left;font-weight:400">' + esc(t.da) + ' → <b>' + esc(t.a) + '</b></td></tr>').join('') + '</table>' : '');
+      r.trasferiti.map(t => '<tr><td>' + esc(t.targa) + '</td><td style="text-align:left;font-weight:400">' + esc(t.da) + ' → <b>' + esc(t.a) + '</b></td></tr>').join('') + '</table>' : '') +
+    ((r.duplicati_uniti || []).length ? '<p><b>Schede veicolo unite</b> <span class="muted">(stessa targa/telaio: lo storico è sul veicolo)</span></p><table>' +
+      r.duplicati_uniti.map(t => '<tr><td>' + esc(t.targa || t.telaio) + '</td><td style="text-align:left;font-weight:400">' + esc(t.clienti.join(' / ')) + ' → <b>' + esc(t.intestatario) + '</b></td></tr>').join('') + '</table>' : '');
   document.getElementById('dlg-riepilogo').showModal();
   controllaInArrivo(); carica();
 }
@@ -679,22 +682,25 @@ async function caricaFiltri() {
     (r.conflitti || []).map(rigaConflitto).join('') || '<tr><td colspan="3" class="muted">Nessun conflitto di intestazione.</td></tr>';
 }
 function rigaConflitto(c) {
-  const nuovo = c[c.nuovo], vecchio = c[c.nuovo === 'a' ? 'b' : 'a'];
-  const lato = (x, etichetta) => '<div><b>' + esc(x.cliente) + '</b> <span class="muted">' + etichetta + ' · ' +
-    (x.importato || 'data ignota') + ' — ' + esc(x.file) + (x.telefono ? ' · ' + esc(x.telefono) : '') + '</span></div>';
-  return `<tr><td><b>${esc(c.targa)}</b><div class="muted">${esc(nuovo.veicolo)}</div>${c.stessa_persona ? '<div><span class="badge b-avviso">stesso nome</span></div>' : ''}</td>
-    <td>${lato(nuovo, 'più recente')}${lato(vecchio, 'precedente')}</td>
+  const righe = c.membri.map((m, i) => '<div><b>' + esc(m.cliente) + '</b> <span class="muted">' + (i === 0 ? 'più recente · ' : '') +
+    (m.importato || 'data ignota') + ' — ' + esc(m.file) + (m.attivo ? '' : ' · non attivo') + '</span></div>').join('');
+  return `<tr><td><b>${esc(c.targa || c.telaio)}</b><div class="muted">${esc(c.telaio)}</div>
+      ${c.conflitto_telai ? '<div><span class="badge b-tel">telai diversi: da verificare</span></div>' : ''}</td>
+    <td>${righe}</td>
     <td><div class="azioni">
-      <button onclick="decidiConflitto('${c.chiave}', ${nuovo.vid}, ${vecchio.vid}, 'passaggio')">🔁 Passaggio: ${esc(nuovo.cliente.slice(0, 18))}</button>
-      <button onclick="decidiConflitto('${c.chiave}', ${nuovo.vid}, ${vecchio.vid}, 'stessa')">🔗 Stessa persona</button>
-      <button onclick="decidiConflitto('${c.chiave}', ${nuovo.vid}, ${vecchio.vid}, 'ignora')">❌ Veicoli diversi</button>
+      ${c.conflitto_telai ? '' : `<button onclick='decidiConflitto(${JSON.stringify(c.ids)}, "unisci")'>🔗 Unisci</button>`}
+      <button onclick='decidiConflitto(${JSON.stringify(c.ids)}, "ignora")'>❌ Veicoli diversi</button>
     </div></td></tr>`;
 }
-async function decidiConflitto(chiave, vidNuovo, vidVecchio, azione) {
-  const testi = {passaggio: 'Confermo il passaggio di proprietà? Il precedente intestatario risulterà senza questa auto.',
-                 stessa: 'Confermo: è la stessa persona? Unisco clienti e schede veicolo.'};
-  if (testi[azione] && !confirm(testi[azione])) return;
-  const r = await api('/api/conflitti', {chiave, vid_nuovo: vidNuovo, vid_vecchio: vidVecchio, azione});
+async function decidiConflitto(ids, azione) {
+  if (azione === 'unisci' && !confirm('Unisco queste schede in un veicolo solo?')) return;
+  const r = await api('/api/conflitti', {ids, azione});
+  if (r.messaggio) alert(r.messaggio);
+  caricaFiltri(); carica();
+}
+async function unisciTuttiDuplicati() {
+  if (!confirm('Unisco tutte le schede con stessa targa o telaio (esclusi i casi con telai diversi)?')) return;
+  const r = await api('/api/conflitti', {azione: 'tutti'});
   if (r.messaggio) alert(r.messaggio);
   caricaFiltri(); carica();
 }
@@ -1115,7 +1121,7 @@ def crea_handler(percorso_db: Path):
                                        for r in database.candidati_flotta(conn, soglia=4)],
                             "omonimi": database.gruppi_omonimi(conn)[:60],
                             "doppioni": database.trova_doppioni_veicoli(conn)[:80],
-                            "conflitti": database.conflitti_proprieta(conn)[:100],
+                            "conflitti": database.gruppi_veicoli_duplicati(conn)[:150],
                             "varianti": database.gruppi_varianti_flotta(conn)[:60],
                         })
                     elif url.path == "/api/dekra":
@@ -1224,10 +1230,15 @@ def crea_handler(percorso_db: Path):
                             database.ignora_omonimi(conn, chiave)
                             _json(self, {"ok": True, "messaggio": "Registrato: sono persone diverse, non verranno più proposti."})
                     elif self.path == "/api/conflitti":
-                        msg = database.risolvi_conflitto(conn, int(dati.get("vid_nuovo", 0)),
-                                                         int(dati.get("vid_vecchio", 0)), dati.get("azione", ""))
-                        invalida()
-                        _json(self, {"ok": True, "messaggio": msg})
+                        if dati.get("azione") == "tutti":
+                            unite = database.unisci_veicoli_duplicati(conn)
+                            invalida()
+                            _json(self, {"ok": True, "messaggio": f"Unite {len(unite)} schede duplicate."})
+                        else:
+                            msg = database.risolvi_duplicato(conn, [int(i) for i in dati.get("ids", [])],
+                                                             dati.get("azione", ""))
+                            invalida()
+                            _json(self, {"ok": True, "messaggio": msg})
                     elif self.path == "/api/telefono":
                         self._telefono(conn, dati)
                     elif self.path == "/api/sms-segna":

@@ -152,6 +152,10 @@ def importa(conn, cartella: Path, nome: str) -> dict:
     trasferiti = e.get("trasferiti") or []
     if trasferiti:
         metriche.append(("Veicoli passati a un nuovo proprietario", len(trasferiti)))
+    uniti = e.get("duplicati_uniti") or []
+    if uniti:
+        metriche.append(("Schede veicolo duplicate unite", len(uniti)))
     _sposta(percorso, "elaborati")
     _cache_anteprima.clear()
-    return {"tipo": ETICHETTE[tipo], "file": n, "metriche": metriche, "trasferiti": trasferiti}
+    return {"tipo": ETICHETTE[tipo], "file": n, "metriche": metriche,
+            "trasferiti": trasferiti, "duplicati_uniti": uniti}
