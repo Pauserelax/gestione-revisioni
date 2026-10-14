@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import calendar
+import functools
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 
 from .parser_ccf import RigaVeicolo
+from .scadenze import prossima_scadenza
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clienti (
@@ -310,6 +312,51 @@ def _escluso_di_default(codice: str) -> bool:
     return not (1 <= n <= 23 and n != 6)
 
 
+def _foto_scadenze(conn: sqlite3.Connection) -> dict[int, tuple]:
+    """(immatricolazione, ultima revisione, scadenza) di ogni veicolo attivo."""
+    oggi = date.today()
+    foto = {}
+    for r in conn.execute(
+        """SELECT v.id, v.data_immatricolazione AS imm,
+                  (SELECT MAX(data_revisione) FROM revisioni_effettuate x WHERE x.veicolo_id = v.id) AS ult
+           FROM veicoli v WHERE v.attivo = 1"""
+    ):
+        imm = date.fromisoformat(r["imm"]) if r["imm"] else None
+        ult = date.fromisoformat(r["ult"]) if r["ult"] else None
+        scad = prossima_scadenza(imm, ult, oggi)
+        foto[r["id"]] = (r["imm"], r["ult"], scad.isoformat() if scad else "")
+    return foto
+
+
+def conserva_contatti(importa):
+    """Gli esiti dei contatti sono legati alla scadenza. Se un import CORREGGE
+    la data di immatricolazione (stessa ultima revisione) la scadenza si sposta
+    ma è lo stesso ciclo: i contatti già registrati seguono la nuova scadenza,
+    altrimenti i clienti già chiamati tornano "da contattare"."""
+    @functools.wraps(importa)
+    def wrapper(conn, *args, **kwargs):
+        prima = _foto_scadenze(conn)
+        esito = importa(conn, *args, **kwargs)
+        dopo = _foto_scadenze(conn)
+        spostati = 0
+        for vid, (imm0, ult0, scad0) in prima.items():
+            if vid not in dopo:
+                continue
+            imm1, ult1, scad1 = dopo[vid]
+            if scad0 and scad1 and scad0 != scad1 and imm0 != imm1 and ult0 == ult1:
+                spostati += conn.execute(
+                    "UPDATE contatti SET scadenza = ? WHERE veicolo_id = ? AND scadenza = ?",
+                    (scad1, vid, scad0),
+                ).rowcount
+        if spostati:
+            conn.commit()
+        if isinstance(esito, dict):
+            esito["contatti_riallineati"] = spostati
+        return esito
+    return wrapper
+
+
+@conserva_contatti
 def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origine: str,
                   punti_vendita: dict[str, str] | None = None) -> dict:
     """Inserisce/aggiorna clienti e veicoli. Il telaio è la chiave dei veicoli."""
@@ -522,6 +569,7 @@ def _passa_di_proprietario(conn: sqlite3.Connection, veicolo, cliente_id: int, t
     return True
 
 
+@conserva_contatti
 def importa_storico(conn: sqlite3.Connection, righe, file_origine: str) -> dict:
     """Importa le righe del parser storico con dedup su telaio/targa/cliente."""
     nuovi = aggiornati = revisioni = feedbacks = dismessi = 0
@@ -959,6 +1007,7 @@ def riaggancia_telai_parziali(conn: sqlite3.Connection, righe) -> dict:
     return esito
 
 
+@conserva_contatti
 def importa_immatricolazioni(conn: sqlite3.Connection, righe, file_origine: str) -> dict:
     """Aggiorna le date di immatricolazione (fonte autorevole: registro del
     collega). Match per telaio, poi targa, poi cliente+marca (candidato unico).
