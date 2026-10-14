@@ -373,6 +373,7 @@ def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origi
         (file_origine, adesso, len(righe), nuovi, aggiornati),
     )
     conn.commit()
+    ripristina_con_dati(conn)
     return {"righe": len(righe), "nuovi": nuovi, "aggiornati": aggiornati,
             "trasferiti": trasferiti, "non_spostati": non_spostati,
             "duplicati_uniti": unisci_veicoli_duplicati(conn, adesso)}
@@ -725,6 +726,9 @@ def riaggancia_dekra(conn: sqlite3.Connection) -> int:
     return n
 
 
+CUTOFF_ARCHIVIO = "2022-01-01"
+
+
 def ripristina_con_dati(conn: sqlite3.Connection) -> int:
     """Riporta in gestione i veicoli archiviati per mancanza di dati che nel
     frattempo hanno ottenuto una data validabile (es. revisione reale da Dekra):
@@ -732,7 +736,9 @@ def ripristina_con_dati(conn: sqlite3.Connection) -> int:
     n = conn.execute(
         """UPDATE veicoli SET archiviato = 0
            WHERE attivo = 1 AND IFNULL(archiviato, 0) = 1
-             AND EXISTS (SELECT 1 FROM revisioni_effettuate r WHERE r.veicolo_id = veicoli.id)"""
+             AND (data_immatricolazione >= ?
+                  OR EXISTS (SELECT 1 FROM revisioni_effettuate r WHERE r.veicolo_id = veicoli.id))""",
+        (CUTOFF_ARCHIVIO,),
     ).rowcount
     conn.commit()
     return n
@@ -1036,11 +1042,12 @@ def importa_immatricolazioni(conn: sqlite3.Connection, righe, file_origine: str)
          esiti["nuovi"], esiti["date_aggiornate"]),
     )
     conn.commit()
+    ripristina_con_dati(conn)
     esiti["duplicati_uniti"] = unisci_veicoli_duplicati(conn)
     return esiti
 
 
-def archivia_pre(conn: sqlite3.Connection, cutoff: str = "2022-01-01", ripristina: bool = False) -> dict:
+def archivia_pre(conn: sqlite3.Connection, cutoff: str = CUTOFF_ARCHIVIO, ripristina: bool = False) -> dict:
     """Archivia i veicoli non gestibili: immatricolati prima del cutoff (o senza
     alcuna data) E senza revisioni registrate che permettano di calcolare un
     ciclo. Reversibile con ripristina=True."""
