@@ -50,7 +50,7 @@ def esporta_lista_chiamate(scadenze: list[ScadenzaVeicolo], percorso: Path, oggi
             s.modello,
             s.telaio,
             s.data_immatricolazione.strftime("%d/%m/%Y") if s.data_immatricolazione else "",
-            "presunta" if s.fonte_data == "mese_report" else s.fonte_data,
+            "presunta" if s.fonte_data in ("mese_report", "mese_intervallo") else s.fonte_data,
             s.punto_vendita,
             s.lead_tcar,
             s.avviso,

@@ -30,7 +30,7 @@ def _stampa_tabella(scadenze, limite=None) -> None:
             s.telefono[:16],
             s.marca,
             s.modello,
-            "presunta" if s.fonte_data == "mese_report" else s.fonte_data,
+            "presunta" if s.fonte_data in ("mese_report", "mese_intervallo") else s.fonte_data,
         ))
     if limite and len(scadenze) > limite:
         print(f"... e altri {len(scadenze) - limite} veicoli")

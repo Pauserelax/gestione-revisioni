@@ -8,7 +8,7 @@ import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 
-from .parser_ccf import RigaVeicolo
+from .parser_ccf import RigaVeicolo, e_intervallo, mesi_nel_nome
 from .scadenze import prossima_scadenza
 
 SCHEMA = """
@@ -251,6 +251,7 @@ def _migra(conn: sqlite3.Connection) -> None:
         """)
         conn.commit()
     _migra_importazione(conn)
+    _correggi_mesi_report(conn)
 
 
 def _migra_importazione(conn: sqlite3.Connection) -> None:
@@ -328,6 +329,25 @@ def _foto_scadenze(conn: sqlite3.Connection) -> dict[int, tuple]:
     return foto
 
 
+def _riallinea_contatti(conn: sqlite3.Connection, prima: dict[int, tuple]) -> int:
+    """Sposta i contatti sulla nuova scadenza dei veicoli la cui data di
+    immatricolazione è stata corretta (stessa ultima revisione)."""
+    dopo = _foto_scadenze(conn)
+    spostati = 0
+    for vid, (imm0, ult0, scad0) in prima.items():
+        if vid not in dopo:
+            continue
+        imm1, ult1, scad1 = dopo[vid]
+        if scad0 and scad1 and scad0 != scad1 and imm0 != imm1 and ult0 == ult1:
+            spostati += conn.execute(
+                "UPDATE contatti SET scadenza = ? WHERE veicolo_id = ? AND scadenza = ?",
+                (scad1, vid, scad0),
+            ).rowcount
+    if spostati:
+        conn.commit()
+    return spostati
+
+
 def conserva_contatti(importa):
     """Gli esiti dei contatti sono legati alla scadenza. Se un import CORREGGE
     la data di immatricolazione (stessa ultima revisione) la scadenza si sposta
@@ -337,23 +357,39 @@ def conserva_contatti(importa):
     def wrapper(conn, *args, **kwargs):
         prima = _foto_scadenze(conn)
         esito = importa(conn, *args, **kwargs)
-        dopo = _foto_scadenze(conn)
-        spostati = 0
-        for vid, (imm0, ult0, scad0) in prima.items():
-            if vid not in dopo:
-                continue
-            imm1, ult1, scad1 = dopo[vid]
-            if scad0 and scad1 and scad0 != scad1 and imm0 != imm1 and ult0 == ult1:
-                spostati += conn.execute(
-                    "UPDATE contatti SET scadenza = ? WHERE veicolo_id = ? AND scadenza = ?",
-                    (scad1, vid, scad0),
-                ).rowcount
-        if spostati:
-            conn.commit()
+        spostati = _riallinea_contatti(conn, prima)
         if isinstance(esito, dict):
             esito["contatti_riallineati"] = spostati
         return esito
     return wrapper
+
+
+def _correggi_mesi_report(conn: sqlite3.Connection) -> None:
+    """Le date "presunte" dal nome del file: i file che coprono più mesi
+    (es. Ottobre_Dicembre) valevano il mese FINALE per tutti i veicoli. Se un
+    file di un solo mese ha poi elencato lo stesso veicolo (stesso telaio), il
+    mese giusto è quello del file singolo: la data si corregge e i contatti
+    già registrati seguono la nuova scadenza."""
+    righe = conn.execute(
+        "SELECT id, file_origine, data_immatricolazione AS imm FROM veicoli WHERE fonte_data = 'mese_report'"
+    ).fetchall()
+    da_correggere = []
+    for r in righe:
+        nome = (r["file_origine"] or "").rsplit(".", 1)[0]
+        mesi = mesi_nel_nome(nome)
+        if mesi and not e_intervallo(nome) and mesi[0].isoformat() != r["imm"]:
+            da_correggere.append((mesi[0].isoformat(), r["id"]))
+    intervalli = [
+        (r["id"],) for r in righe
+        if e_intervallo((r["file_origine"] or "").rsplit(".", 1)[0])
+    ]
+    if not da_correggere and not intervalli:
+        return
+    prima = _foto_scadenze(conn)
+    conn.executemany("UPDATE veicoli SET data_immatricolazione = ? WHERE id = ?", da_correggere)
+    conn.executemany("UPDATE veicoli SET fonte_data = 'mese_intervallo' WHERE id = ?", intervalli)
+    conn.commit()
+    _riallinea_contatti(conn, prima)
 
 
 @conserva_contatti
@@ -431,7 +467,7 @@ def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origi
 # Il registro immatricolazioni del collega è la FONTE UFFICIALE (decisione
 # utente 17/07/2026): vince su tutto tranne le correzioni manuali.
 PRIORITA_FONTE = {"manuale": 4, "immatricolazioni": 3, "tcar": 2, "storico": 1,
-                  "data_garanzia": 1, "mese_report": 0, "stimata": 0, "sconosciuta": -1}
+                  "data_garanzia": 1, "mese_report": 0, "mese_intervallo": -0.5, "stimata": 0, "sconosciuta": -1}
 
 # Corrispondenza tra i nomi marca dei file immatricolazioni e i codici WinDrakkar.
 MARCHE_EQUIVALENTI = {"RENAULT": {"RE", "R1", "RENAULT"}, "DACIA": {"DC", "DACIA"}}

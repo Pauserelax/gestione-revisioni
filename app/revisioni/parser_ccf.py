@@ -89,15 +89,27 @@ def _campo(riga: str, nome: str) -> str:
     return riga[i:j].strip()
 
 
+def mesi_nel_nome(nome: str) -> list[date]:
+    """Fine mese di ogni "mese anno" nel nome (es. "Ottobre_Dicembre 2022" ->
+    solo "dicembre 2022": un intervallo non ha un mese preciso)."""
+    nome = nome.lower()
+    trovati = []
+    for m in re.finditer(r"(gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)\s*[_ ]\s*(\d{4})", nome):
+        mese, anno = MESI_IT[m.group(1)], int(m.group(2))
+        trovati.append(date(anno, mese, calendar.monthrange(anno, mese)[1]))
+    return trovati
+
+
+def e_intervallo(nome: str) -> bool:
+    """Il nome indica più mesi (es. "Ottobre_Dicembre 2022", "Luglio_Agosto 2024")."""
+    nome = nome.lower()
+    return len(set(re.findall(r"gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre", nome))) > 1
+
+
 def mese_da_nome_file(percorso: Path) -> date | None:
     """Estrae mese/anno dal nome file (es. "..._luglio 2022.xlsx") come fine mese."""
-    nome = percorso.stem.lower()
-    m = re.search(r"(gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)\s*[_ ]\s*(\d{4})", nome)
-    if not m:
-        return None
-    mese = MESI_IT[m.group(1)]
-    anno = int(m.group(2))
-    return date(anno, mese, calendar.monthrange(anno, mese)[1])
+    trovati = mesi_nel_nome(percorso.stem)
+    return trovati[0] if trovati else None
 
 
 def leggi_report_ccf(percorso: Path) -> tuple[list[RigaVeicolo], dict[str, str]]:
@@ -109,6 +121,9 @@ def leggi_report_ccf(percorso: Path) -> tuple[list[RigaVeicolo], dict[str, str]]
     wb = openpyxl.load_workbook(percorso, data_only=True, read_only=True)
     ws = wb.worksheets[0]
     fine_mese_report = mese_da_nome_file(percorso)
+    # Un file che copre più mesi non dice in quale mese cade il singolo veicolo:
+    # la data è meno attendibile e un file di un solo mese la sostituisce.
+    fonte_mese = "mese_intervallo" if e_intervallo(percorso.stem) else "mese_report"
 
     veicoli: list[RigaVeicolo] = []
     punti_vendita: dict[str, str] = {}
@@ -135,7 +150,7 @@ def leggi_report_ccf(percorso: Path) -> tuple[list[RigaVeicolo], dict[str, str]]
         if data_garanzia:
             data_rif, fonte = data_garanzia, "data_garanzia"
         elif fine_mese_report:
-            data_rif, fonte = fine_mese_report, "mese_report"
+            data_rif, fonte = fine_mese_report, fonte_mese
         elif data_acquisto:
             # Stima: la consegna avviene di norma poco dopo la fattura d'acquisto.
             data_rif, fonte = data_acquisto, "stimata"

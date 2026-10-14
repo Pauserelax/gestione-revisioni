@@ -147,7 +147,7 @@ def genera_storico(conn: sqlite3.Connection, percorso: Path) -> Path:
                 "marca": v["marca"] or "", "modello": v["modello"] or "",
                 "targa": v["targa"] or "", "telaio": v["telaio"] or "",
                 "imm": v["data_immatricolazione"] or "", "imm_it": _it(v["data_immatricolazione"]),
-                "fonte": "presunta" if v["fonte_data"] == "mese_report" else (v["fonte_data"] or ""),
+                "fonte": "presunta" if v["fonte_data"] in ("mese_report", "mese_intervallo") else (v["fonte_data"] or ""),
                 "attivo": bool(v["attivo"]),
                 "scadenza": s.scadenza.isoformat() if s and s.scadenza and v["attivo"] else "",
                 "scadenza_it": s.scadenza.strftime("%d/%m/%Y") if s and s.scadenza and v["attivo"] else "",

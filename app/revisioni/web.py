@@ -1020,7 +1020,7 @@ def crea_handler(percorso_db: Path):
                             "veicolo_id": s.veicolo_id, "stato": s.stato, "fase": s.fase,
                             "scadenza": s.scadenza.strftime("%d/%m/%Y") if s.scadenza else "",
                             "immatricolazione": s.data_immatricolazione.strftime("%d/%m/%Y") if s.data_immatricolazione else "",
-                            "fonte_data": "presunta" if s.fonte_data == "mese_report" else s.fonte_data,
+                            "fonte_data": "presunta" if s.fonte_data in ("mese_report", "mese_intervallo") else s.fonte_data,
                             "ultima_revisione": s.ultima_revisione.strftime("%d/%m/%Y") if s.ultima_revisione else "",
                             "giorni": s.giorni_rimanenti, "cliente": s.cliente,
                             "telefono": s.telefono, "targa": s.targa, "telaio": s.telaio,
