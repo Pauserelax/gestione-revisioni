@@ -10,6 +10,7 @@ ordine e listino.
 from __future__ import annotations
 
 import calendar
+from collections import Counter
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -42,6 +43,11 @@ SLICES = {
     "data_acquisto": (155, 184),
     "listino": (184, 220),
 }
+
+# Mese del report dedotto dal contenuto: almeno 3 date di garanzia nello stesso
+# mese e almeno la metà di tutte quelle presenti.
+MIN_GARANZIE_MESE = 3
+QUOTA_MESE_REPORT = 0.5
 
 MESI_IT = {
     "gennaio": 1, "febbraio": 2, "marzo": 3, "aprile": 4,
@@ -112,6 +118,38 @@ def mese_da_nome_file(percorso: Path) -> date | None:
     return trovati[0] if trovati else None
 
 
+def mese_report_dal_contenuto(righe: list[RigaVeicolo]) -> date | None:
+    """Fine del mese a cui si riferisce il report, ricavata SOLO dalle date di
+    garanzia presenti nelle righe (il nome del file non conta, può essere
+    sbagliato): vale il mese in cui cade la maggioranza di quelle date. Se i
+    mesi sono sparsi (es. un file che copre un trimestre) o le garanzie sono
+    troppo poche non c'è un mese affidabile e si ritorna None."""
+    mesi = Counter((r.data_garanzia.year, r.data_garanzia.month) for r in righe if r.data_garanzia)
+    totale = sum(mesi.values())
+    if not totale:
+        return None
+    (anno, mese), n = mesi.most_common(1)[0]
+    if n < MIN_GARANZIE_MESE or n / totale < QUOTA_MESE_REPORT:
+        return None
+    return date(anno, mese, calendar.monthrange(anno, mese)[1])
+
+
+def _assegna_date_riferimento(righe: list[RigaVeicolo]) -> None:
+    """Data per il calcolo revisione di ogni riga: la garanzia se c'è; altrimenti
+    il mese del report dedotto dal contenuto; altrimenti una stima dalla data di
+    acquisto (la consegna segue di norma la fattura); altrimenti nessuna."""
+    fine_mese = mese_report_dal_contenuto(righe)
+    for r in righe:
+        if r.data_garanzia:
+            r.data_riferimento, r.fonte_data = r.data_garanzia, "data_garanzia"
+        elif fine_mese:
+            r.data_riferimento, r.fonte_data = fine_mese, "mese_report"
+        elif r.data_acquisto:
+            r.data_riferimento, r.fonte_data = r.data_acquisto, "stimata"
+        else:
+            r.data_riferimento, r.fonte_data = None, "sconosciuta"
+
+
 def leggi_report_ccf(percorso: Path) -> tuple[list[RigaVeicolo], dict[str, str]]:
     """Legge il file Excel del riepilogo mensile C.C.F.
 
@@ -120,11 +158,6 @@ def leggi_report_ccf(percorso: Path) -> tuple[list[RigaVeicolo], dict[str, str]]
     """
     wb = openpyxl.load_workbook(percorso, data_only=True, read_only=True)
     ws = wb.worksheets[0]
-    fine_mese_report = mese_da_nome_file(percorso)
-    # Un file che copre più mesi non dice in quale mese cade il singolo veicolo:
-    # la data è meno attendibile e un file di un solo mese la sostituisce.
-    fonte_mese = "mese_intervallo" if e_intervallo(percorso.stem) else "mese_report"
-
     veicoli: list[RigaVeicolo] = []
     punti_vendita: dict[str, str] = {}
     for row in ws.iter_rows(values_only=True):
@@ -147,15 +180,6 @@ def leggi_report_ccf(percorso: Path) -> tuple[list[RigaVeicolo], dict[str, str]]
 
         data_garanzia = _parse_data(_campo(testo, "data_garanzia"))
         data_acquisto = _parse_data(_campo(testo, "data_acquisto"))
-        if data_garanzia:
-            data_rif, fonte = data_garanzia, "data_garanzia"
-        elif fine_mese_report:
-            data_rif, fonte = fine_mese_report, fonte_mese
-        elif data_acquisto:
-            # Stima: la consegna avviene di norma poco dopo la fattura d'acquisto.
-            data_rif, fonte = data_acquisto, "stimata"
-        else:
-            data_rif, fonte = None, "sconosciuta"
 
         from .modelli import normalizza_marca, normalizza_modello
         veicoli.append(RigaVeicolo(
@@ -175,8 +199,7 @@ def leggi_report_ccf(percorso: Path) -> tuple[list[RigaVeicolo], dict[str, str]]
             documento_acquisto=_campo(testo, "documento_acquisto"),
             data_acquisto=_parse_data(_campo(testo, "data_acquisto")),
             listino=_campo(testo, "listino"),
-            data_riferimento=data_rif,
-            fonte_data=fonte,
         ))
     wb.close()
+    _assegna_date_riferimento(veicoli)
     return veicoli, punti_vendita
