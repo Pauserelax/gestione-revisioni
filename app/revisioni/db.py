@@ -9,7 +9,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from .parser_ccf import RigaVeicolo, e_intervallo, mesi_nel_nome
-from .scadenze import prossima_scadenza
+from .scadenze import prossima_scadenza, raggruppa_veicoli_cliente, sms_consentito
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clienti (
@@ -251,7 +251,60 @@ def _migra(conn: sqlite3.Connection) -> None:
         """)
         conn.commit()
     _migra_importazione(conn)
+    _migra_sms_scelta(conn)
+    _migra_punti_vendita(conn)
     _correggi_mesi_report(conn)
+
+
+def _migra_sms_scelta(conn: sqlite3.Connection) -> None:
+    """veicoli.sms_scelta: scelta dell'operatore sugli SMS per i clienti con più
+    veicoli (NULL = automatico, 1 = sì, 0 = no). Idempotente e non distruttiva."""
+    colonne = {r["name"] for r in conn.execute("PRAGMA table_info(veicoli)")}
+    if "sms_scelta" not in colonne:
+        conn.execute("ALTER TABLE veicoli ADD COLUMN sms_scelta INTEGER")
+        conn.commit()
+
+
+def norm_pv(codice) -> str:
+    """Codice punto vendita confrontabile: senza spazi, senza zeri iniziali in
+    eccesso, a due cifre ("6", " 06", "006" -> "06"). I codici non numerici
+    restano com'erano (senza spazi); il vuoto resta vuoto."""
+    c = str(codice if codice is not None else "").strip()
+    if c.isdigit():
+        return c.lstrip("0").zfill(2)
+    return c
+
+
+def _assicura_punti_vendita(conn: sqlite3.Connection) -> int:
+    """Crea la riga in punti_vendita per ogni codice usato da un veicolo e non
+    ancora censito, con la politica di default (_escluso_di_default): un codice
+    sconosciuto non deve passare inosservato come "incluso" per errore.
+    I veicoli senza codice (registro immatricolazioni) non c'entrano."""
+    mancanti = [r[0] for r in conn.execute(
+        """SELECT DISTINCT v.punto_vendita FROM veicoli v
+           WHERE IFNULL(v.punto_vendita, '') != ''
+             AND NOT EXISTS (SELECT 1 FROM punti_vendita p WHERE p.codice = v.punto_vendita)""")]
+    for codice in mancanti:
+        conn.execute("INSERT OR IGNORE INTO punti_vendita (codice, descrizione, escluso) VALUES (?, '', ?)",
+                     (codice, 1 if _escluso_di_default(codice) else 0))
+    return len(mancanti)
+
+
+def _migra_punti_vendita(conn: sqlite3.Connection) -> None:
+    """Normalizza i codici punto vendita dei veicoli ("6" -> "06": il report C.C.F.
+    li scriveva grezzi mentre punti_vendita usa due cifre) e censisce i codici
+    sconosciuti. Idempotente: a regime non tocca niente."""
+    cambiati = 0
+    for r in conn.execute(
+        "SELECT DISTINCT punto_vendita AS pv FROM veicoli WHERE punto_vendita IS NOT NULL"
+    ).fetchall():
+        nuovo = norm_pv(r["pv"])
+        if nuovo != r["pv"]:
+            conn.execute("UPDATE veicoli SET punto_vendita = ? WHERE punto_vendita = ?", (nuovo, r["pv"]))
+            cambiati += 1
+    creati = _assicura_punti_vendita(conn)
+    if cambiati or creati:
+        conn.commit()
 
 
 def _migra_importazione(conn: sqlite3.Connection) -> None:
@@ -397,6 +450,9 @@ def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origi
                   punti_vendita: dict[str, str] | None = None) -> dict:
     """Inserisce/aggiorna clienti e veicoli. Il telaio è la chiave dei veicoli."""
     for codice, descrizione in (punti_vendita or {}).items():
+        codice = norm_pv(codice)
+        if not codice:
+            continue
         conn.execute(
             """INSERT INTO punti_vendita (codice, descrizione, escluso) VALUES (?, ?, ?)
                ON CONFLICT(codice) DO UPDATE SET descrizione = excluded.descrizione
@@ -410,6 +466,7 @@ def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origi
     adesso = datetime.now().isoformat(timespec="seconds")
     for r in righe:
         cliente_id = _trova_o_crea_cliente(conn, r.ragione_sociale, r.telefono or None, None)
+        pv = norm_pv(r.punto_vendita)   # "6" e "06" sono lo stesso punto vendita
 
         esistente = conn.execute(
             "SELECT * FROM veicoli WHERE telaio = ?", (r.telaio,)
@@ -422,7 +479,7 @@ def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origi
                 """UPDATE veicoli SET marca=?, modello=?, versione=?, serie=?, punto_vendita=?,
                    data_ordine=?, documento_acquisto=?, listino=?, file_origine=?
                    WHERE id=?""",
-                (r.marca, r.modello, r.versione, r.serie, r.punto_vendita,
+                (r.marca, r.modello, r.versione, r.serie, pv,
                  _iso(r.data_ordine), r.documento_acquisto, r.listino,
                  file_origine, esistente["id"]),
             )
@@ -440,7 +497,7 @@ def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origi
                    cliente_id, data_immatricolazione, fonte_data, data_ordine,
                    documento_acquisto, listino, file_origine)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (r.telaio, r.marca, r.modello, r.versione, r.serie, r.punto_vendita,
+                (r.telaio, r.marca, r.modello, r.versione, r.serie, pv,
                  cliente_id, _iso(r.data_riferimento), r.fonte_data, _iso(r.data_ordine),
                  r.documento_acquisto, r.listino, file_origine),
             ).lastrowid
@@ -450,6 +507,9 @@ def importa_righe(conn: sqlite3.Connection, righe: list[RigaVeicolo], file_origi
             nuovi += 1
 
     _timbra_import(conn, toccati, file_origine, adesso)
+    # un codice punto vendita mai visto nasce con la politica di default
+    # (es. un 28 o un 35 risultano subito esclusi, non "inclusi per sbaglio")
+    _assicura_punti_vendita(conn)
 
     conn.execute(
         "INSERT INTO import_log (file, data_import, righe_lette, veicoli_nuovi, veicoli_aggiornati) VALUES (?, ?, ?, ?, ?)",
@@ -554,9 +614,9 @@ RANGO_FONTE = {"altro": 1, "manuale": 2, "usato": 3}
 
 
 def fonte_proprieta(file: str | None) -> str:
-    """Peso della fonte che stabilisce l'intestatario: il file usato è
-    l'aggiornamento finale dei proprietari, poi viene l'assegnazione manuale
-    dell'operatore, poi tutti gli altri file."""
+    """Peso della fonte che stabilisce l'intestatario, a parità di data del dato:
+    il file usato è l'aggiornamento finale dei proprietari, poi viene
+    l'assegnazione manuale dell'operatore, poi tutti gli altri file."""
     nome = (file or "").upper()
     if nome == "INSERIMENTO MANUALE":
         return "manuale"
@@ -564,7 +624,11 @@ def fonte_proprieta(file: str | None) -> str:
 
 
 def _rango(fonte: str | None, data: str | None) -> tuple:
-    return (RANGO_FONTE.get(fonte or "altro", 1), data or "")
+    """Chi è il proprietario più recente? Prima la DATA del dato (data vuota =
+    la più bassa: un file senza data non toglie mai il veicolo a chi ha una data),
+    poi il peso della fonte (usato > manuale > altro). Così un file vecchio
+    importato dopo uno nuovo non riporta indietro l'intestatario."""
+    return (data or "", RANGO_FONTE.get(fonte or "altro", 1))
 
 
 def _imposta_proprieta(conn: sqlite3.Connection, veicolo_id: int, fonte: str, data: str) -> None:
@@ -574,9 +638,10 @@ def _imposta_proprieta(conn: sqlite3.Connection, veicolo_id: int, fonte: str, da
 def _passa_di_proprietario(conn: sqlite3.Connection, veicolo, cliente_id: int, trasferiti: list,
                            file_origine: str = "", data_fonte: str = "", non_spostati: list | None = None) -> bool:
     """Il file indica un cliente: se è diverso dall'intestatario attuale il veicolo
-    passa al nuovo, ma solo se la fonte ha almeno lo stesso peso di quella che
-    aveva stabilito l'intestatario (usato > manuale > altro; a pari peso, la data
-    del dato). Il vecchio proprietario resta nello storico di revisioni e contatti.
+    (la scheda, con la sua storia di revisioni e contatti) passa al nuovo cliente,
+    ma solo se il dato non è più vecchio di quello che aveva stabilito
+    l'intestatario (vedi _rango: prima la data, poi usato > manuale > altro). Il
+    vecchio proprietario perde il veicolo; il passaggio resta in passaggi_proprieta.
     Ritorna True se dopo la chiamata l'intestatario coincide con il cliente del file."""
     fonte = fonte_proprieta(file_origine)
     nuovo_rango = _rango(fonte, data_fonte)
@@ -591,11 +656,15 @@ def _passa_di_proprietario(conn: sqlite3.Connection, veicolo, cliente_id: int, t
             "da": vecchio["nome"] if vecchio else "", "a": nuovo["nome"] if nuovo else ""}
     if nuovo_rango < attuale:
         if non_spostati is not None:
-            motivo = "assegnato a mano" if veicolo["prop_fonte"] == "manuale" else (
-                "da file usato" if veicolo["prop_fonte"] == "usato" else "dato più recente già presente")
+            if attuale[0] > nuovo_rango[0]:
+                motivo = "dato più recente già presente"
+            else:
+                motivo = "assegnato a mano" if veicolo["prop_fonte"] == "manuale" else (
+                    "da file usato" if veicolo["prop_fonte"] == "usato" else "dato più recente già presente")
             non_spostati.append({**voce, "motivo": motivo})
         return False
-    conn.execute("UPDATE veicoli SET cliente_id = ?, attivo = 1, prop_fonte = ?, prop_data = ? WHERE id = ?",
+    # La scelta SMS (più veicoli per cliente) apparteneva al vecchio proprietario.
+    conn.execute("UPDATE veicoli SET cliente_id = ?, attivo = 1, prop_fonte = ?, prop_data = ?, sms_scelta = NULL WHERE id = ?",
                  (cliente_id, fonte, data_fonte, veicolo["id"]))
     conn.execute(
         "INSERT INTO passaggi_proprieta (veicolo_id, da_cliente_id, a_cliente_id, data, fonte) VALUES (?, ?, ?, ?, ?)",
@@ -603,6 +672,49 @@ def _passa_di_proprietario(conn: sqlite3.Connection, veicolo, cliente_id: int, t
          datetime.now().isoformat(timespec="seconds"), file_origine))
     trasferiti.append(voce)
     return True
+
+
+class _IndiceVeicoli:
+    """Ricerca dei veicoli per targa/telaio NORMALIZZATI (maiuscolo, senza spazi,
+    trattini o punti), costruita una volta per import: evita una scansione della
+    tabella a ogni riga e tiene aggiornati i veicoli creati o completati durante
+    l'import stesso."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+        self._per_targa: dict[str, list[int]] = {}
+        self._per_telaio: dict[str, int] = {}
+        for r in conn.execute("SELECT id, targa, telaio FROM veicoli ORDER BY id"):
+            self.registra(r["id"], r["targa"], r["telaio"])
+
+    def registra(self, veicolo_id: int, targa: str | None, telaio: str | None) -> None:
+        t, v = _norm_id(targa), _norm_id(telaio)
+        if t:
+            ids = self._per_targa.setdefault(t, [])
+            if veicolo_id not in ids:
+                ids.append(veicolo_id)
+        if v:
+            self._per_telaio.setdefault(v, veicolo_id)
+
+    def _riga(self, veicolo_id: int):
+        return self.conn.execute("SELECT * FROM veicoli WHERE id = ?", (veicolo_id,)).fetchone()
+
+    def per_telaio(self, telaio: str | None):
+        vid = self._per_telaio.get(_norm_id(telaio))
+        return self._riga(vid) if vid else None
+
+    def per_targa(self, targa: str | None, telaio_riga: str | None = None):
+        """Primo veicolo con quella targa. Se `telaio_riga` è indicato, si accetta
+        solo una scheda senza telaio o con lo stesso telaio: due telai diversi
+        sono due veicoli diversi anche se la targa coincide."""
+        for vid in self._per_targa.get(_norm_id(targa), []):
+            v = self._riga(vid)
+            if v is None:
+                continue
+            if telaio_riga is None or not telaio_riga or not v["telaio"] \
+                    or _norm_id(v["telaio"]) == _norm_id(telaio_riga):
+                return v
+        return None
 
 
 @conserva_contatti
@@ -615,17 +727,14 @@ def importa_storico(conn: sqlite3.Connection, righe, file_origine: str) -> dict:
     data_file = data_dato(file_origine)
     fonte_file = fonte_proprieta(file_origine)
     adesso = datetime.now().isoformat(timespec="seconds")
+    indice = _IndiceVeicoli(conn)
     for r in righe:
         cliente_id = _trova_o_crea_cliente(conn, r.cliente, r.telefoni[0] if r.telefoni else None, r.email or None)
 
-        veicolo = None
-        if r.telaio:
-            veicolo = conn.execute("SELECT * FROM veicoli WHERE telaio = ?", (r.telaio,)).fetchone()
+        # targa e telaio si cercano normalizzati (spazi, trattini, minuscole)
+        veicolo = indice.per_telaio(r.telaio) if r.telaio else None
         if veicolo is None and r.targa:
-            veicolo = conn.execute(
-                "SELECT * FROM veicoli WHERE targa = ? AND (telaio IS NULL OR telaio = '' OR ? = '')",
-                (r.targa, r.telaio),
-            ).fetchone()
+            veicolo = indice.per_targa(r.targa, r.telaio)
 
         if veicolo is None:
             veicolo_id = conn.execute(
@@ -637,6 +746,7 @@ def importa_storico(conn: sqlite3.Connection, righe, file_origine: str) -> dict:
                  file_origine),
             ).lastrowid
             _imposta_proprieta(conn, veicolo_id, fonte_file, data_file)
+            indice.registra(veicolo_id, r.targa, r.telaio)
             nuovi += 1
         else:
             veicolo_id = veicolo["id"]
@@ -657,6 +767,7 @@ def importa_storico(conn: sqlite3.Connection, righe, file_origine: str) -> dict:
                 assegnazioni = ", ".join(f"{k} = ?" for k in modifiche)
                 conn.execute(f"UPDATE veicoli SET {assegnazioni} WHERE id = ?",
                              (*modifiche.values(), veicolo_id))
+                indice.registra(veicolo_id, modifiche.get("targa"), modifiche.get("telaio"))
             aggiornati += 1
 
         toccati.add(veicolo_id)
@@ -833,7 +944,7 @@ def veicoli_dati_mancanti(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     revisione nota: con una telefonata si recupera la data e rientrano in
     scadenzario (pulsante "Revisione fatta")."""
     return conn.execute(
-        """SELECT v.id AS veicolo_id, v.targa, v.telaio, v.marca, v.modello,
+        """SELECT v.id AS veicolo_id, v.cliente_id, v.targa, v.telaio, v.marca, v.modello,
                   v.file_origine, c.nome AS cliente, c.telefono
            FROM veicoli v JOIN clienti c ON c.id = v.cliente_id
            LEFT JOIN punti_vendita pv ON pv.codice = v.punto_vendita
@@ -918,6 +1029,15 @@ def statistiche_dekra(conn: sqlite3.Connection) -> dict:
     }
 
 
+def _lead_e_intestatario(lead, nome_cliente: str | None) -> bool:
+    """Il nome del lead (cognome + nome, in qualunque ordine, senza
+    punteggiatura) coincide con quello del cliente intestatario?"""
+    nome_lead = f"{getattr(lead, 'cognome', '') or ''} {getattr(lead, 'nome', '') or ''}".strip()
+    if not nome_lead or not (nome_cliente or "").strip():
+        return False
+    return stessa_persona(nome_lead, nome_cliente)
+
+
 def importa_lead_tcar(conn: sqlite3.Connection, leads, file_origine: str) -> dict:
     """Importa i lead Tcar, li aggancia ai veicoli per telaio e arricchisce
     il database (targa, data immatricolazione reale, email)."""
@@ -929,7 +1049,7 @@ def importa_lead_tcar(conn: sqlite3.Connection, leads, file_origine: str) -> dic
         veicolo = None
         if lead.telaio:
             veicolo = conn.execute(
-                "SELECT v.*, c.email AS cliente_email FROM veicoli v JOIN clienti c ON c.id = v.cliente_id WHERE v.telaio = ?",
+                "SELECT v.*, c.email AS cliente_email, c.nome AS cliente_nome FROM veicoli v JOIN clienti c ON c.id = v.cliente_id WHERE v.telaio = ?",
                 (lead.telaio,),
             ).fetchone()
         if veicolo:
@@ -949,7 +1069,11 @@ def importa_lead_tcar(conn: sqlite3.Connection, leads, file_origine: str) -> dic
                     (*modifiche.values(), veicolo["id"]),
                 )
                 arricchiti += 1
-            if lead.email and not veicolo["cliente_email"]:
+            # L'email del lead è di chi ha compilato il lead: la si scrive sul
+            # cliente solo se il nome coincide con l'intestatario attuale. Un lead
+            # a nome di un'altra persona (venditore, ex proprietario, parente)
+            # non deve finire sull'anagrafica sbagliata; nel dubbio non si scrive.
+            if lead.email and not veicolo["cliente_email"] and _lead_e_intestatario(lead, veicolo["cliente_nome"]):
                 conn.execute(
                     "UPDATE clienti SET email = ? WHERE id = ?",
                     (lead.email, veicolo["cliente_id"]),
@@ -1053,6 +1177,9 @@ def importa_immatricolazioni(conn: sqlite3.Connection, righe, file_origine: str)
     e restituite per il report."""
     esiti = {"righe": 0, "match_telaio": 0, "match_targa": 0, "match_cliente": 0,
              "nuovi": 0, "date_aggiornate": 0, "targhe_aggiunte": 0, "divergenze": []}
+    esiti["trasferiti"] = trasferiti = []
+    esiti["non_spostati"] = non_spostati = []
+    indice = _IndiceVeicoli(conn)
     plate_suffissi: dict[str, set] = {}
     for r in righe:
         if getattr(r, "telaio_parziale", "") and r.targa:
@@ -1061,7 +1188,7 @@ def importa_immatricolazioni(conn: sqlite3.Connection, righe, file_origine: str)
         esiti["righe"] += 1
         veicolo = None
         if r.telaio:
-            veicolo = conn.execute("SELECT * FROM veicoli WHERE telaio = ?", (r.telaio,)).fetchone()
+            veicolo = indice.per_telaio(r.telaio)   # telaio normalizzato
             if veicolo:
                 esiti["match_telaio"] += 1
         if (veicolo is None and getattr(r, "telaio_parziale", "")
@@ -1070,7 +1197,7 @@ def importa_immatricolazioni(conn: sqlite3.Connection, righe, file_origine: str)
             if veicolo:
                 esiti["match_telaio"] += 1
         if veicolo is None and r.targa:
-            veicolo = conn.execute("SELECT * FROM veicoli WHERE targa = ?", (r.targa,)).fetchone()
+            veicolo = indice.per_targa(r.targa)   # targa normalizzata (spazi, trattini, minuscole)
             if veicolo:
                 esiti["match_targa"] += 1
         if veicolo is None and r.targa:
@@ -1088,20 +1215,29 @@ def importa_immatricolazioni(conn: sqlite3.Connection, righe, file_origine: str)
 
         if veicolo is None:
             cliente_id = _trova_o_crea_cliente(conn, r.cliente, None, None)
-            conn.execute(
+            nuovo_id = conn.execute(
                 """INSERT INTO veicoli (telaio, targa, marca, modello, cliente_id,
                    data_immatricolazione, fonte_data, file_origine)
                    VALUES (?, ?, ?, ?, ?, ?, 'immatricolazioni', ?)""",
                 (r.telaio or None, r.targa or None, r.marca, r.modello, cliente_id,
                  r.data_immatricolazione.isoformat(), r.file),
-            )
-            _imposta_proprieta(conn, conn.execute("SELECT last_insert_rowid()").fetchone()[0],
-                               fonte_proprieta(r.file), data_dato(r.file))
+            ).lastrowid
+            _imposta_proprieta(conn, nuovo_id, fonte_proprieta(r.file), data_dato(r.file))
+            indice.registra(nuovo_id, r.targa, r.telaio)
             esiti["nuovi"] += 1
             continue
 
+        # Veicolo già in archivio: la scheda resta (con la sua storia), ma se il
+        # registro indica un cliente diverso passa a lui, salvo che l'intestatario
+        # attuale derivi da un dato più recente (stessa regola degli altri import).
+        if r.cliente:
+            cliente_riga = _trova_o_crea_cliente(conn, r.cliente, None, None)
+            _passa_di_proprietario(conn, veicolo, cliente_riga, trasferiti, r.file or file_origine,
+                                   data_dato(r.file or file_origine), non_spostati)
+
         if r.targa and not veicolo["targa"]:
             conn.execute("UPDATE veicoli SET targa = ? WHERE id = ?", (r.targa, veicolo["id"]))
+            indice.registra(veicolo["id"], r.targa, None)
             esiti["targhe_aggiunte"] += 1
         fonte_esistente = veicolo["fonte_data"] or "sconosciuta"
         data_esistente = veicolo["data_immatricolazione"]
@@ -1395,6 +1531,12 @@ def unisci_veicoli(conn: sqlite3.Connection, id_telaio: int, id_targa: int) -> N
             conn.execute("DELETE FROM clienti WHERE id = ?", (cliente_b,))
     else:
         conn.execute("DELETE FROM veicoli WHERE id = ?", (id_targa,))
+    # scelta SMS: segue il cliente finale (quella della scheda col telaio, se è
+    # dello stesso cliente, altrimenti quella dell'altra scheda)
+    finale = conn.execute("SELECT cliente_id FROM veicoli WHERE id = ?", (id_telaio,)).fetchone()
+    scelta = next((x["sms_scelta"] for x in (a, b)
+                   if x["cliente_id"] == finale["cliente_id"] and x["sms_scelta"] is not None), None)
+    conn.execute("UPDATE veicoli SET sms_scelta = ? WHERE id = ?", (scelta, id_telaio))
     conn.commit()
 
 
@@ -1514,11 +1656,12 @@ def data_dato(file: str | None, data_ordine: str | None = None) -> str:
 
 
 def _chiave_recente(r, prioritario_at: str | None = None):
-    """Ordina le schede dalla più autorevole: peso della fonte (usato > manuale >
-    altro), data del dato, appena importata, data di import, id."""
+    """Ordina le schede dalla più autorevole, con la stessa regola di _rango:
+    prima la data del dato (vuota = la più bassa), poi il peso della fonte
+    (usato > manuale > altro), appena importata, data di import, id."""
     fonte = r["prop_fonte"] or fonte_proprieta(r["ultimo_file"] or r["file_origine"])
     data = r["prop_data"] or data_dato(r["ultimo_file"] or r["file_origine"], r["data_ordine"])
-    return (RANGO_FONTE.get(fonte, 1), data,
+    return (data or "", RANGO_FONTE.get(fonte, 1),
             1 if prioritario_at and r["importato_at"] == prioritario_at else 0,
             r["importato_at"] or "", r["id"])
 
@@ -1632,12 +1775,18 @@ def fondi_gruppo_veicoli(conn: sqlite3.Connection, ids: list[int], prioritario_a
         """UPDATE veicoli SET telaio = ?, targa = ?, marca = ?, modello = ?, versione = ?, serie = ?,
            punto_vendita = ?, data_ordine = ?, documento_acquisto = ?, listino = ?,
            data_immatricolazione = ?, fonte_data = ?, cliente_id = ?, attivo = ?,
-           archiviato = ?, importato_at = ?, ultimo_file = ?, prop_fonte = ?, prop_data = ? WHERE id = ?""",
+           archiviato = ?, importato_at = ?, ultimo_file = ?, prop_fonte = ?, prop_data = ?,
+           sms_scelta = ? WHERE id = ?""",
         (valori["telaio"], valori["targa"], valori["marca"], valori["modello"], valori["versione"],
          valori["serie"], valori["punto_vendita"], valori["data_ordine"], valori["documento_acquisto"],
          valori["listino"], miglior_imm, miglior_fonte, recente["cliente_id"], recente["attivo"],
          min(r["archiviato"] or 0 for r in righe), recente["importato_at"], recente["ultimo_file"],
-         recente["prop_fonte"], recente["prop_data"], sid),
+         recente["prop_fonte"], recente["prop_data"],
+         # la scelta SMS segue l'intestatario finale: prima quella della scheda
+         # più recente, altrimenti quella di un'altra scheda dello stesso cliente
+         next((r["sms_scelta"] for r in [recente, *righe]
+               if r["cliente_id"] == recente["cliente_id"] and r["sms_scelta"] is not None), None),
+         sid),
     )
     if len(clienti_coinvolti) > 1:
         precedenti = [r for r in righe if r["cliente_id"] != recente["cliente_id"]]
@@ -1703,7 +1852,9 @@ def assegna_veicolo(conn: sqlite3.Connection, cliente_id: int, targa: str | None
     else:
         righe = trova_veicoli(conn, targa, telaio)
     adesso = datetime.now().isoformat(timespec="seconds")
-    oggi_mese = adesso[:7]
+    # La scelta dell'operatore vale "da oggi" e passa sempre: data = oggi (giorno
+    # intero), così un file di un mese già chiuso non la scavalca.
+    oggi_data = adesso[:10]
     if not righe:
         if not (targa or telaio):
             raise ValueError("indica targa o telaio")
@@ -1712,7 +1863,7 @@ def assegna_veicolo(conn: sqlite3.Connection, cliente_id: int, targa: str | None
                                              marca, modello, data_imm)
         if ultima_revisione:
             registra_revisione(conn, nuovo_id, ultima_revisione, fonte="dichiarata dal cliente")
-        _imposta_proprieta(conn, nuovo_id, "manuale", oggi_mese)
+        _imposta_proprieta(conn, nuovo_id, "manuale", oggi_data)
         conn.commit()
         return {"veicolo_id": nuovo_id, "creato": True, "da": None}
     ids = [r["id"] for r in righe]
@@ -1723,7 +1874,10 @@ def assegna_veicolo(conn: sqlite3.Connection, cliente_id: int, targa: str | None
     v = righe[0]
     da = v["cliente_nome"]
     conn.execute("UPDATE veicoli SET cliente_id = ?, attivo = 1, archiviato = 0, prop_fonte = 'manuale', prop_data = ? WHERE id = ?",
-                 (cliente_id, oggi_mese, v["id"]))
+                 (cliente_id, oggi_data, v["id"]))
+    if v["cliente_id"] != cliente_id:
+        # la scelta SMS apparteneva al vecchio proprietario
+        conn.execute("UPDATE veicoli SET sms_scelta = NULL WHERE id = ?", (v["id"],))
     if targa and not v["targa"]:
         conn.execute("UPDATE veicoli SET targa = ? WHERE id = ?", (targa.upper().replace(" ", ""), v["id"]))
     if telaio and not v["telaio"]:
@@ -1799,39 +1953,182 @@ def elenca_punti_vendita(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+# Motivi per cui un veicolo NON può ricevere SMS/email (mostrati in dashboard).
+MOTIVO_NON_ATTIVO = "veicolo dismesso (non più del cliente)"
+MOTIVO_ARCHIVIATO = "veicolo archiviato (fuori gestione)"
+MOTIVO_FLOTTA = "cliente segnato come flotta"
+MOTIVO_PV_ESCLUSO = "punto vendita escluso"
+MOTIVO_SMS_NO = "escluso a mano dagli SMS"
+MOTIVO_NON_RECENTE = "cliente con più veicoli: non è il più recente"
+MOTIVO_NUMERO_DOPPIO = "stesso numero di un altro SMS in coda"
+MOTIVO_NON_TROVATO = "veicolo non trovato"
+
+
+def veicoli_inviabili(conn: sqlite3.Connection, veicolo_ids=None) -> dict[int, str]:
+    """UNICA regola di inviabilità: dice, per ogni veicolo, se può ricevere SMS/email.
+
+    Ritorna {veicolo_id: motivo}: motivo vuoto = inviabile. Condizioni (le stesse
+    dello scadenzario più la regola dei clienti con più veicoli):
+      - veicolo attivo e non archiviato;
+      - cliente non flotta;
+      - punto vendita non escluso (veicoli senza codice, dal registro
+        immatricolazioni, restano inclusi);
+      - più veicoli per cliente: entra solo il più recente, salvo scelta a mano
+        (sms_scelta 1 = sì, 0 = no).
+    La usano aggiungi_a_coda, coda_invio (invio ed export) e la vista della coda:
+    una riga messa in coda prima di un'esclusione non parte lo stesso.
+    Con veicolo_ids=None valuta tutti i veicoli."""
+    ids = None if veicolo_ids is None else list(dict.fromkeys(int(i) for i in veicolo_ids))
+    if ids is not None and not ids:
+        return {}
+    n_veicoli, id_piu_recente = raggruppa_veicoli_cliente(conn)
+    base = """SELECT v.id, v.attivo, IFNULL(v.archiviato, 0) AS archiviato, v.cliente_id,
+                     IFNULL(c.flotta, 0) AS flotta, IFNULL(pv.escluso, 0) AS pv_escluso,
+                     v.sms_scelta
+              FROM veicoli v JOIN clienti c ON c.id = v.cliente_id
+              LEFT JOIN punti_vendita pv ON pv.codice = v.punto_vendita"""
+    righe = []
+    if ids is None:
+        righe = conn.execute(base).fetchall()
+    else:
+        for i in range(0, len(ids), 500):
+            blocco = ids[i:i + 500]
+            righe += conn.execute(f"{base} WHERE v.id IN ({','.join('?' * len(blocco))})", blocco).fetchall()
+    esito: dict[int, str] = {}
+    for r in righe:
+        if not r["attivo"]:
+            motivo = MOTIVO_NON_ATTIVO
+        elif r["archiviato"]:
+            motivo = MOTIVO_ARCHIVIATO
+        elif r["flotta"]:
+            motivo = MOTIVO_FLOTTA
+        elif r["pv_escluso"]:
+            motivo = MOTIVO_PV_ESCLUSO
+        elif r["sms_scelta"] == 0:
+            motivo = MOTIVO_SMS_NO
+        elif not sms_consentito(r["sms_scelta"], id_piu_recente.get(r["cliente_id"]) == r["id"]):
+            motivo = MOTIVO_NON_RECENTE
+        else:
+            motivo = ""
+        esito[r["id"]] = motivo
+    for i in ids or []:
+        esito.setdefault(i, MOTIVO_NON_TROVATO)
+    return esito
+
+
+def imposta_sms_scelta(conn: sqlite3.Connection, veicolo_id: int, valore) -> None:
+    """Scelta dell'operatore sugli SMS di un veicolo: 1 = sì, 0 = no, None = automatico
+    (solo il veicolo più recente del cliente)."""
+    if valore is not None:
+        if valore not in (0, 1) or isinstance(valore, str):
+            raise ValueError("valore non valido: usa 1 (sì), 0 (no) o vuoto (automatico)")
+        valore = int(valore)
+    if conn.execute("UPDATE veicoli SET sms_scelta = ? WHERE id = ?", (valore, veicolo_id)).rowcount == 0:
+        raise ValueError("veicolo non trovato")
+    conn.commit()
+
+
+def _numeri_in_coda_sms(conn: sqlite3.Connection) -> dict[str, int]:
+    """{cellulare valido: veicolo_id} delle voci SMS in coda e non ancora inviate."""
+    from .telefoni import cellulare_valido
+    numeri: dict[str, int] = {}
+    for r in conn.execute(
+        """SELECT q.veicolo_id, c.telefono FROM code_invio q
+           JOIN veicoli v ON v.id = q.veicolo_id JOIN clienti c ON c.id = v.cliente_id
+           WHERE q.canale = 'sms' AND q.inviato_il IS NULL ORDER BY q.id"""
+    ):
+        n = cellulare_valido(r["telefono"] or "")
+        if n:
+            numeri.setdefault(n, r["veicolo_id"])
+    return numeri
+
+
 def aggiungi_a_coda(conn: sqlite3.Connection, veicolo_ids: list[int], canale: str,
-                    scadenze: dict[int, str]) -> int:
+                    scadenze: dict[int, str]) -> dict:
     """Mette i veicoli selezionati in coda d'invio (sms|brevo). Chi è già in
-    coda per lo stesso canale senza invio effettuato non viene duplicato."""
+    coda per lo stesso canale senza invio effettuato non viene duplicato.
+
+    Scarta chi non è inviabile (veicoli_inviabili) e, per gli SMS, chi ha lo
+    stesso cellulare di un'altra voce già in coda (un numero = un SMS).
+    Ritorna {"aggiunti", "gia_in_coda", "scartati", "motivi": {motivo: quanti}}."""
+    from .telefoni import cellulare_valido
     adesso = datetime.now().isoformat(timespec="seconds")
-    aggiunti = 0
+    inviabili = veicoli_inviabili(conn, veicolo_ids)
+    numeri = _numeri_in_coda_sms(conn) if canale == "sms" else {}
+    aggiunti = gia_in_coda = 0
+    motivi: dict[str, int] = {}
     for vid in veicolo_ids:
+        motivo = inviabili.get(int(vid), MOTIVO_NON_TROVATO)
+        if motivo:
+            motivi[motivo] = motivi.get(motivo, 0) + 1
+            continue
         gia = conn.execute(
             "SELECT 1 FROM code_invio WHERE veicolo_id = ? AND canale = ? AND inviato_il IS NULL",
             (vid, canale),
         ).fetchone()
         if gia:
+            gia_in_coda += 1
             continue
+        if canale == "sms":
+            tel = conn.execute("SELECT c.telefono FROM veicoli v JOIN clienti c ON c.id = v.cliente_id WHERE v.id = ?",
+                               (vid,)).fetchone()
+            numero = cellulare_valido((tel["telefono"] if tel else "") or "")
+            if numero and numero in numeri:
+                motivi[MOTIVO_NUMERO_DOPPIO] = motivi.get(MOTIVO_NUMERO_DOPPIO, 0) + 1
+                continue
+            if numero:
+                numeri[numero] = vid
         conn.execute(
             "INSERT INTO code_invio (veicolo_id, canale, scadenza, aggiunto_il) VALUES (?, ?, ?, ?)",
             (vid, canale, scadenze.get(vid, ""), adesso),
         )
         aggiunti += 1
     conn.commit()
-    return aggiunti
+    return {"aggiunti": aggiunti, "gia_in_coda": gia_in_coda,
+            "scartati": sum(motivi.values()), "motivi": motivi}
 
 
-def coda_invio(conn: sqlite3.Connection, canale: str, solo_in_coda: bool = True) -> list[sqlite3.Row]:
+def coda_invio(conn: sqlite3.Connection, canale: str, solo_in_coda: bool = True,
+               solo_inviabili: bool = False) -> list[dict]:
+    """Voci della coda d'invio, come dizionari con due campi in più:
+    `trattenuta` e `motivo`. Una voce non inviata è TRATTENUTA se il veicolo non è
+    più inviabile (veicoli_inviabili: punto vendita escluso dopo l'inserimento,
+    flotta, veicolo non più recente, ...) o se, per gli SMS, un'altra voce in coda
+    ha lo stesso cellulare. Le voci trattenute NON vengono cancellate: restano in
+    coda e la dashboard ne mostra il motivo. Con solo_inviabili=True (invio ed
+    export) le trattenute non vengono restituite."""
+    from .telefoni import cellulare_valido
     filtro = "AND q.inviato_il IS NULL" if solo_in_coda else ""
-    return conn.execute(f"""
+    righe = [dict(r) for r in conn.execute(f"""
         SELECT q.id, q.veicolo_id, q.scadenza, q.aggiunto_il, q.inviato_il,
-               c.nome AS cliente, c.telefono, c.email,
+               c.id AS cliente_id, c.nome AS cliente, c.telefono, c.email,
                v.targa, v.telaio, v.marca, v.modello
         FROM code_invio q
         JOIN veicoli v ON v.id = q.veicolo_id
         JOIN clienti c ON c.id = v.cliente_id
         WHERE q.canale = ? {filtro}
-        ORDER BY q.inviato_il IS NOT NULL, q.aggiunto_il DESC""", (canale,)).fetchall()
+        ORDER BY q.inviato_il IS NOT NULL, q.aggiunto_il DESC, q.id DESC""", (canale,))]
+    da_inviare = [r for r in righe if not r["inviato_il"]]
+    motivi = veicoli_inviabili(conn, [r["veicolo_id"] for r in da_inviare]) if da_inviare else {}
+    visti: set[str] = set()
+    # il cellulare lo tiene la voce messa in coda per prima
+    for r in sorted(da_inviare, key=lambda x: x["id"]):
+        motivo = motivi.get(r["veicolo_id"], MOTIVO_NON_TROVATO)
+        if not motivo and canale == "sms":
+            numero = cellulare_valido(r["telefono"] or "")
+            if numero:
+                if numero in visti:
+                    motivo = MOTIVO_NUMERO_DOPPIO
+                else:
+                    visti.add(numero)
+        r["motivo"] = motivo
+        r["trattenuta"] = bool(motivo)
+    for r in righe:
+        if r["inviato_il"]:
+            r["motivo"], r["trattenuta"] = "", False
+    if solo_inviabili:
+        righe = [r for r in righe if not r["trattenuta"]]
+    return righe
 
 
 def rimuovi_da_coda(conn: sqlite3.Connection, coda_id: int) -> None:
@@ -1852,10 +2149,9 @@ def segna_coda_inviata(conn: sqlite3.Connection, canale: str) -> int:
     """Marca l'intera coda del canale come inviata oggi e registra l'esito sul
     contatto di ogni veicolo (sms_inviato / email_inviata)."""
     adesso = datetime.now().isoformat(timespec="seconds")
-    in_coda = conn.execute(
-        "SELECT id, veicolo_id, scadenza FROM code_invio WHERE canale = ? AND inviato_il IS NULL",
-        (canale,),
-    ).fetchall()
+    # solo le voci inviabili: quelle trattenute non sono nel file esportato e
+    # restano in coda (non si registra un invio mai avvenuto)
+    in_coda = coda_invio(conn, canale, solo_in_coda=True, solo_inviabili=True)
     esito = "sms_inviato" if canale == "sms" else "email_inviata"
     for r in in_coda:
         conn.execute("UPDATE code_invio SET inviato_il = ? WHERE id = ?", (adesso, r["id"]))
@@ -1997,6 +2293,9 @@ def clienti_senza_veicolo(conn: sqlite3.Connection) -> list[dict]:
     """Clienti storici rimasti senza veicolo attivo: da richiamare per capire
     che auto guidano ora — restiamo il loro fornitore di revisione.
 
+    Ci rientrano anche i clienti che hanno PERSO il veicolo per un passaggio di
+    proprietà (la scheda è passata a un altro cliente e a loro non è rimasto
+    niente). Come nello scadenzario, i veicoli di punti vendita esclusi non contano.
     Ogni riga include motivo, data e fonte della dismissione dell'ultimo veicolo."""
     import re as re_mod
     righe = conn.execute("""
@@ -2007,11 +2306,25 @@ def clienti_senza_veicolo(conn: sqlite3.Connection) -> list[dict]:
                 FROM contatti k JOIN veicoli v2 ON v2.id = k.veicolo_id
                 WHERE v2.cliente_id = c.id
                   AND k.esito IN ('VENDUTA','AUTO VENDUTA','DEMOLITA','RUBATA','non_possiede_piu')
-                ORDER BY k.data_contatto DESC LIMIT 1) AS dismissione
+                ORDER BY k.data_contatto DESC LIMIT 1) AS dismissione,
+               (SELECT p.data || CHAR(31) || IFNULL(p.fonte,'')
+                FROM passaggi_proprieta p JOIN veicoli vp ON vp.id = p.veicolo_id
+                LEFT JOIN punti_vendita pp ON pp.codice = vp.punto_vendita
+                WHERE p.da_cliente_id = c.id AND IFNULL(vp.archiviato,0) = 0
+                  AND IFNULL(pp.escluso,0) = 0
+                ORDER BY p.data DESC, p.id DESC LIMIT 1) AS passaggio
         FROM clienti c
-        LEFT JOIN veicoli uv ON uv.id = (
-            SELECT v3.id FROM veicoli v3 WHERE v3.cliente_id = c.id ORDER BY v3.id DESC LIMIT 1)
-        WHERE EXISTS (SELECT 1 FROM veicoli v WHERE v.cliente_id = c.id AND IFNULL(v.archiviato,0) = 0)
+        LEFT JOIN veicoli uv ON uv.id = COALESCE(
+            (SELECT v3.id FROM veicoli v3 WHERE v3.cliente_id = c.id ORDER BY v3.id DESC LIMIT 1),
+            (SELECT p2.veicolo_id FROM passaggi_proprieta p2 WHERE p2.da_cliente_id = c.id
+             ORDER BY p2.data DESC, p2.id DESC LIMIT 1))
+        WHERE (EXISTS (SELECT 1 FROM veicoli v LEFT JOIN punti_vendita pv ON pv.codice = v.punto_vendita
+                       WHERE v.cliente_id = c.id AND IFNULL(v.archiviato,0) = 0 AND IFNULL(pv.escluso,0) = 0)
+               OR EXISTS (SELECT 1 FROM passaggi_proprieta p3
+                          JOIN veicoli vq ON vq.id = p3.veicolo_id
+                          LEFT JOIN punti_vendita pq ON pq.codice = vq.punto_vendita
+                          WHERE p3.da_cliente_id = c.id AND IFNULL(vq.archiviato,0) = 0
+                            AND IFNULL(pq.escluso,0) = 0))
           AND NOT EXISTS (SELECT 1 FROM veicoli v WHERE v.cliente_id = c.id AND v.attivo = 1 AND IFNULL(v.archiviato,0) = 0)
         ORDER BY c.nome
     """).fetchall()
@@ -2024,6 +2337,11 @@ def clienti_senza_veicolo(conn: sqlite3.Connection) -> list[dict]:
             dismesso_il = data_contatto[:10]
             m = re_mod.search(r"\[import ([^\]/]+)", note)
             fonte = m.group(1).strip() if m else ("operatore" if esito == "non_possiede_piu" else "")
+        elif r["passaggio"]:
+            data_passaggio, fonte_passaggio = r["passaggio"].split(chr(31), 1)
+            motivo = "passato a un altro cliente"
+            dismesso_il = data_passaggio[:10]
+            fonte = fonte_passaggio
         # marca/modello a volte coincidono nei dati storici: evita "RENAULT RENAULT"
         marca, modello = (r["v_marca"] or "").strip(), (r["v_modello"] or "").strip()
         veicolo = modello if marca and marca == modello else " ".join(filter(None, [marca, modello]))

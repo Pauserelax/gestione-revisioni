@@ -57,16 +57,16 @@ brevo_template_id    =            # ID del template; segnaposto nel template:
 #   Il template DEVE includere il link di disiscrizione e i dati del mittente.
 
 # ---- MODULO SMS -- gateway "SMS Script" di SMSBiz (vedi manuale dell'account) ----
-sms_url            =
-sms_metodo         = GET
-sms_param_utente   = user
-sms_param_password = pass
-sms_param_mittente = sender
-sms_param_numero   = numero
+sms_url            = http://www.nsgateway.net/smsscript/sendsms.php?tipo=1
+sms_metodo         = POST
+sms_param_utente   = login
+sms_param_password = password
+sms_param_mittente = mitt
+sms_param_numero   = dest
 sms_param_testo    = testo
-sms_utente         =
+sms_utente         =              # login SMSBiz
 sms_password       =
-sms_mittente       =
+sms_mittente       =              # OBBLIGATORIO: alias registrato su gestionealias.it, identico
 sms_ok_contiene    = OK           # stringa nella risposta che indica successo
 sms_pausa_ms       = 0
 """

@@ -75,27 +75,43 @@ def invia(righe: list[dict], cfg: dict, cartella_dati: Path) -> dict:
     """Invia via gateway il testo SMS a ogni riga di coda con cellulare valido,
     riusando la composizione (template, limite 160) dell'export smscafè.
 
-    `righe` è l'output di database.coda_invio(conn, 'sms', solo_in_coda=True)
-    convertito in dict."""
-    from .sms import TESTO_PREDEFINITO, _cellulare, _testo_template, controlla_template
+    `righe` è l'output di database.coda_invio(conn, 'sms', solo_in_coda=True,
+    solo_inviabili=True) convertito in dict. Regole di sicurezza anche qui:
+    - un numero = un SMS per invio (le voci con lo stesso numero restano in coda);
+    - se nessuna variante del testo sta in 160 caratteri la voce NON parte e
+      resta in coda;
+    - i veicoli in fase ARRETRATO usano sms_testo_arretrato.txt se esiste."""
+    from .sms import (MAX_SMS, _cellulare, componi, controlla_testi, scadenza_da_riga,
+                      testi_sms, testo_per_scadenza)
 
-    testo = _testo_template(cartella_dati / "sms_testo.txt", TESTO_PREDEFINITO)
+    testi = testi_sms(cartella_dati)
     esito = {"inviati": 0, "inviati_ids": [], "saltati_senza_numero": 0,
+              "saltati_numero_doppio": 0, "saltati_testo_lungo": 0,
               "errori": [], "interrotto": False}
     try:
-        controlla_template(testo)
+        controlla_testi(testi, [r.get("scadenza") for r in righe])
     except ValueError as e:
         esito["errori"].append(str(e))
         esito["interrotto"] = True
         return esito
 
     pausa = float(cfg.get("sms_pausa_ms") or 0) / 1000
+    oggi = date.today()
+    visti: set[str] = set()
     for r in righe:
         numero = _cellulare(r.get("telefono") or "")
         if not numero:
             esito["saltati_senza_numero"] += 1
             continue
-        messaggio = _componi_messaggio({**r, "telefono": numero}, testo)
+        if numero in visti:
+            esito["saltati_numero_doppio"] += 1
+            continue
+        testo, _tipo = testo_per_scadenza(testi, r.get("scadenza"), oggi)
+        messaggio, entro_limite = componi(testo, scadenza_da_riga({**r, "telefono": numero}))
+        if not entro_limite or len(messaggio) > MAX_SMS:
+            esito["saltati_testo_lungo"] += 1
+            continue
+        visti.add(numero)
         try:
             ok, risposta = _chiama_gateway(cfg, numero, messaggio)
         except urllib.error.URLError as e:

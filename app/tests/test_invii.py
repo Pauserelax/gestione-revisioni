@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as tmp:
     p = Path(tmp) / "config_invii.txt"
     cfg = invii.leggi_config(p)
     check(p.exists(), "leggi_config crea il file col template")
-    check(cfg.get("sms_metodo") == "GET", "default sms_metodo=GET")
+    check(cfg.get("sms_metodo") == "POST", "default sms_metodo=POST (gateway SMSBiz)")
     check(invii.stato(cfg) == {"brevo": False, "sms": False}, f"stato col template vuoto: {invii.stato(cfg)}")
 
     p2 = Path(tmp) / "c2.txt"

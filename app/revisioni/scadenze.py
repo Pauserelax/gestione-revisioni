@@ -42,6 +42,13 @@ class ScadenzaVeicolo:
     fonte_file: str = ""       # ultimo file di import che ha fornito/aggiornato il veicolo
     mai_contattato: bool = False  # nessun contatto registrato, mai (lista "cold")
     email: str = ""
+    cliente_id: int = 0
+    # Più veicoli per cliente: negli SMS entra di default solo il più recente
+    # (salvo scelta manuale: sms_scelta 1 = sì, 0 = no, None = automatico).
+    n_veicoli: int = 1          # veicoli attivi e in gestione del cliente
+    e_piu_recente: bool = True  # è il veicolo più recente del cliente
+    sms_scelta: int | None = None
+    sms_ok: bool = True         # può ricevere SMS/email (regola più veicoli)
 
 
 def fine_mese(anno: int, mese: int) -> date:
@@ -80,6 +87,32 @@ def _parse_iso(testo: str | None) -> date | None:
     return date.fromisoformat(testo) if testo else None
 
 
+def raggruppa_veicoli_cliente(conn: sqlite3.Connection) -> tuple[dict[int, int], dict[int, int]]:
+    """Per ogni cliente: quanti veicoli attivi e in gestione ha e quale è il più
+    recente (data di immatricolazione, a parità id più alto; data assente = più
+    bassa). Ritorna ({cliente_id: n}, {cliente_id: veicolo_id del più recente}).
+    È l'unica definizione di "veicolo più recente": la usano sia lo scadenzario
+    sia il controllo di inviabilità delle code."""
+    quanti: dict[int, int] = {}
+    migliore: dict[int, tuple[str, int]] = {}
+    for r in conn.execute(
+        """SELECT id, cliente_id, data_immatricolazione AS imm FROM veicoli
+           WHERE attivo = 1 AND IFNULL(archiviato, 0) = 0"""
+    ):
+        cid = r["cliente_id"]
+        quanti[cid] = quanti.get(cid, 0) + 1
+        chiave = (r["imm"] or "", r["id"])
+        if cid not in migliore or chiave > migliore[cid]:
+            migliore[cid] = chiave
+    return quanti, {cid: k[1] for cid, k in migliore.items()}
+
+
+def sms_consentito(scelta: int | None, e_piu_recente: bool) -> bool:
+    """Regola SMS per i clienti con più veicoli: scelta a mano (1 sì, 0 no) oppure,
+    in automatico, solo il veicolo più recente."""
+    return scelta == 1 or (scelta is None and e_piu_recente)
+
+
 def calcola_scadenze(conn: sqlite3.Connection, oggi: date | None = None, giorni_allarme: int = 60,
                      includi_esclusi: bool = False) -> list[ScadenzaVeicolo]:
     oggi = oggi or date.today()
@@ -88,7 +121,8 @@ def calcola_scadenze(conn: sqlite3.Connection, oggi: date | None = None, giorni_
                v.data_immatricolazione, v.fonte_data, v.cliente_id, v.file_origine,
                c.nome AS cliente, c.telefono, c.email,
                (SELECT MAX(data_revisione) FROM revisioni_effettuate r WHERE r.veicolo_id = v.id) AS ultima_revisione,
-               (SELECT campagna FROM lead_tcar l WHERE l.veicolo_id = v.id ORDER BY creazione DESC LIMIT 1) AS lead_tcar
+               (SELECT campagna FROM lead_tcar l WHERE l.veicolo_id = v.id ORDER BY creazione DESC LIMIT 1) AS lead_tcar,
+               v.sms_scelta
         FROM veicoli v JOIN clienti c ON c.id = v.cliente_id
         LEFT JOIN punti_vendita pv ON pv.codice = v.punto_vendita
         WHERE v.attivo = 1 AND IFNULL(v.archiviato, 0) = 0
@@ -106,6 +140,7 @@ def calcola_scadenze(conn: sqlite3.Connection, oggi: date | None = None, giorni_
                GROUP BY cliente_id"""
         )
     }
+    n_veicoli, id_piu_recente = raggruppa_veicoli_cliente(conn)
     # Ultimo esito per (veicolo, scadenza) in una sola query.
     ultimo_esito: dict[tuple[int, str], str] = {}
     contattati: set[int] = set()
@@ -131,6 +166,8 @@ def calcola_scadenze(conn: sqlite3.Connection, oggi: date | None = None, giorni_
                 fase = "ARRETRATO"
             else:
                 fase = {0: "MESE_CORRENTE", 1: "CHIAMATA", 2: "SMS"}.get(diff_mesi, "FUTURA")
+        e_piu_recente = id_piu_recente.get(row["cliente_id"]) == row["id"]
+        scelta = row["sms_scelta"]
         risultati.append(ScadenzaVeicolo(
             veicolo_id=row["id"],
             telaio=row["telaio"] or "",
@@ -155,6 +192,11 @@ def calcola_scadenze(conn: sqlite3.Connection, oggi: date | None = None, giorni_
             fonte_file=row["file_origine"] or "",
             mai_contattato=row["id"] not in contattati,
             email=row["email"] or "",
+            cliente_id=row["cliente_id"],
+            n_veicoli=n_veicoli.get(row["cliente_id"], 1),
+            e_piu_recente=e_piu_recente,
+            sms_scelta=scelta,
+            sms_ok=sms_consentito(scelta, e_piu_recente),
         ))
     ordine = {"SCADUTA": 0, "IN_SCADENZA": 1, "PROSSIMA": 2, "FUTURA": 3, "DATA_MANCANTE": 4}
     risultati.sort(key=lambda s: (ordine[s.stato], s.scadenza or date.max, s.cliente))

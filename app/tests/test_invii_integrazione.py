@@ -57,7 +57,9 @@ demo.carica(conn)
 # metti 3 veicoli in coda brevo e 3 in coda sms; forza email/telefono
 vids = [r["id"] for r in conn.execute("SELECT id FROM veicoli LIMIT 4")]
 conn.execute("UPDATE clienti SET email='cliente@example.com' WHERE id IN (SELECT cliente_id FROM veicoli WHERE id IN (%s))" % ",".join(map(str, vids[:3])))
-conn.execute("UPDATE clienti SET telefono='3357911234' WHERE id IN (SELECT cliente_id FROM veicoli WHERE id IN (%s))" % ",".join(map(str, vids[:3])))
+# un numero = un SMS per invio: ogni cliente ha il suo cellulare (finto, valido)
+for vid, num in zip(vids[:3], ("3357911234", "3396210478", "3473052961")):
+    conn.execute("UPDATE clienti SET telefono=? WHERE id = (SELECT cliente_id FROM veicoli WHERE id = ?)", (num, vid))
 conn.commit()
 database.aggiungi_a_coda(conn, vids[:3], "brevo", {v: "2026-11-30" for v in vids[:3]})
 database.aggiungi_a_coda(conn, vids[:3], "sms", {v: "2026-11-30" for v in vids[:3]})

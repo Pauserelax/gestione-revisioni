@@ -15,8 +15,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import db as database
-from . import in_arrivo, invii
-from .scadenze import calcola_scadenze, da_contattare
+from . import impostazioni, in_arrivo, invii, sms
+from .scadenze import calcola_scadenze, da_contattare, raggruppa_veicoli_cliente
 
 _lock = threading.Lock()
 
@@ -82,6 +82,27 @@ PAGINA = """<!DOCTYPE html>
   .b-avviso { background: #fce5cd; color: #b45309; }
   .b-esito { background: #e0e0e0; color: #444; }
   .b-tel { background: #f4cccc; color: #7a1f1f; }
+  .b-multi { background: #ff9800; color: #1c1e21; font-weight: 800; font-size: 12px; border: 2px solid #b45309; padding: 1px 9px; cursor: pointer; }
+  .b-multi:hover { background: #ffb74d; }
+  .b-sms-si { background: #d9ead3; color: #274e13; }
+  .b-sms-no { background: #e0e0e0; color: #555; }
+  .b-trattenuta { background: #f4cccc; color: #7a1f1f; font-weight: 600; }
+  tr.trattenuta td { background: #fff4f4; }
+  .avviso-box { background: #fff8e1; border: 1px solid #e8b400; border-radius: 8px; padding: 8px 12px; margin: 8px 0; font-size: 13px; white-space: pre-line; }
+  dialog#dlg-vetture { border: none; border-radius: 12px; padding: 20px 24px; width: min(860px, 96vw); box-shadow: 0 8px 30px rgba(0,0,0,.3); }
+  dialog#dlg-vetture::backdrop { background: rgba(0,0,0,.4); }
+  dialog#dlg-vetture table { margin: 10px 0 14px; box-shadow: none; }
+  .imp-box { background: #fff; border-radius: 8px; padding: 14px 18px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  .imp-box h3 { margin: 0 0 4px; font-size: 15px; }
+  .imp-box textarea { width: 100%; min-height: 90px; padding: 8px 10px; border: 1px solid #ccc; border-radius: 6px; font: 14px/1.4 inherit; resize: vertical; }
+  .imp-box button { border: 1px solid #ccc; background: #fff; border-radius: 6px; padding: 5px 10px; font-size: 13px; cursor: pointer; }
+  .imp-box button.principale { background: #23395d; color: #fff; border-color: #23395d; font-weight: 600; }
+  .imp-box button:disabled { opacity: .45; cursor: not-allowed; }
+  .imp-segnaposto button { font-family: monospace; margin: 2px 4px 2px 0; background: #eef2f8; }
+  .imp-anteprima { background: #f7f9fc; border: 1px dashed #9aa4b2; border-radius: 8px; padding: 10px 12px; margin-top: 8px; font-size: 14px; }
+  .imp-anteprima .msg { font-weight: 600; margin: 4px 0; }
+  .imp-errori { color: #b3261e; font-size: 13px; margin-top: 6px; white-space: pre-line; }
+  .oltre { color: #b3261e; font-weight: 700; }
   .btn-tel { border: none; background: none; cursor: pointer; font-size: 13px; padding: 0 2px; opacity: .55; }
   .btn-tel:hover { opacity: 1; }
   .cliente-card { background: #fff; border-radius: 8px; padding: 12px 16px; margin-bottom: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
@@ -127,7 +148,8 @@ PAGINA = """<!DOCTYPE html>
   <button data-tab="cerca">🔍 Cerca cliente</button>
   <button data-tab="invii">📤 Invii</button>
   <button data-tab="stat">📊 Statistiche</button>
-  <button data-tab="filtri">⚙️ Filtri</button>
+  <button data-tab="filtri">🧹 Filtri</button>
+  <button data-tab="impostazioni">⚙️ Impostazioni</button>
   <button data-tab="aiuto">❓ Legenda</button>
 </nav>
 <div id="banner-arrivo"></div>
@@ -146,6 +168,12 @@ PAGINA = """<!DOCTYPE html>
 </dialog>
 <dialog id="dlg-riepilogo"><h3>✅ Importazione completata</h3><div id="riepilogo-corpo"></div>
   <button onclick="document.getElementById('dlg-riepilogo').close()">Chiudi</button></dialog>
+<dialog id="dlg-vetture">
+  <h3 id="vt-titolo">🚗 Vetture del cliente</h3>
+  <div class="muted">Per default negli SMS (e nelle email) entra <b>solo la vettura più recente</b> del cliente. Per ogni vettura puoi scegliere a mano: <b>Automatico</b> (regola di default), <b>Sì</b> (ricevi l'SMS anche se non è la più recente) o <b>No</b> (mai SMS). Le liste di chiamata non cambiano: tutte le vetture restano chiamabili.</div>
+  <table id="vt-tabella"><thead><tr><th>Vettura</th><th>Targa</th><th>Immatricolazione</th><th>Scadenza</th><th>Stato SMS</th><th>Scelta SMS</th></tr></thead><tbody></tbody></table>
+  <button onclick="document.getElementById('dlg-vetture').close()">Chiudi</button>
+</dialog>
 <dialog id="dlg-nuovo">
   <form method="dialog" onsubmit="return false">
     <h3>＋ Nuovo cliente revisione</h3>
@@ -188,6 +216,7 @@ PAGINA = """<!DOCTYPE html>
       <button data-f="RISCALDA">♻️ Riscalda clienti</button>
       <button data-f="DATI">📇 Dati mancanti</button>
       <button data-f="LEAD">🎯 Con lead Tcar</button>
+      <button data-f="MULTI" title="Clienti con più di un veicolo attivo">🚗 Più veicoli</button>
       <label style="font-size:13px">📅 Vai al mese: <input type="month" id="mese-futuro"></label>
       <input type="search" id="cerca-chiamate" placeholder="Filtra questa lista per nome, targa, telaio…">
       <span id="avviso-ricerca" class="muted" style="display:none;font-size:12px">cerca solo nella lista qui sotto — per trovare un cliente in tutto l'archivio usa <a href="#" onclick="document.querySelector('[data-tab=cerca]').click();return false">🔍 Cerca cliente</a></span>
@@ -220,7 +249,8 @@ PAGINA = """<!DOCTYPE html>
     </table>
   </section>
   <section id="tab-invii" style="display:none">
-    <h3 style="margin:6px 0">✉️ Coda SMS (smscafè) — <span id="n-coda-sms">0</span> in coda</h3>
+    <h3 style="margin:6px 0">✉️ Coda SMS (smscafè) — <span id="n-coda-sms">0</span> in coda<span id="n-trattenute-sms" class="badge b-trattenuta" style="margin-left:8px;display:none"></span></h3>
+    <div id="avviso-testo-coda" class="avviso-box" style="display:none"></div>
     <div class="filtri">
       <button id="btn-invia-sms" style="display:none" onclick="inviaCoda('sms')">📨 Invia ora la coda SMS</button>
       <button id="btn-prova-sms" style="display:none" onclick="inviaProva('sms')">✉️ SMS di prova a un numero…</button>
@@ -229,7 +259,7 @@ PAGINA = """<!DOCTYPE html>
       <button onclick="svuotaCoda('sms')">🗑 Svuota coda</button>
     </div>
     <table id="tabella-coda-sms" style="margin-bottom:26px"><thead><tr><th>Cliente</th><th>Telefono</th><th>Veicolo</th><th>Scadenza</th><th>In coda dal</th><th>Inviato il</th><th></th></tr></thead><tbody></tbody></table>
-    <h3 style="margin:6px 0">📧 Coda Brevo (email) — <span id="n-coda-brevo">0</span> in coda</h3>
+    <h3 style="margin:6px 0">📧 Coda Brevo (email) — <span id="n-coda-brevo">0</span> in coda<span id="n-trattenute-brevo" class="badge b-trattenuta" style="margin-left:8px;display:none"></span></h3>
     <div class="filtri">
       <button id="btn-invia-brevo" style="display:none" onclick="inviaCoda('brevo')">📧 Invia ora la coda Brevo</button>
       <button id="btn-prova-brevo" style="display:none" onclick="inviaProva('brevo')">✉️ Email di prova a un indirizzo…</button>
@@ -282,6 +312,11 @@ PAGINA = """<!DOCTYPE html>
       </details>
     </div>
   </section>
+  <section id="tab-impostazioni" style="display:none">
+    <p class="muted" style="font-size:13px">Qui cambi i due testi degli SMS (normale e arretrato), con anteprima dal vivo. Credenziali e parametri degli invii e copie di sicurezza non si cambiano da qui.</p>
+    <div id="imp-testo-normale" class="imp-box"></div>
+    <div id="imp-testo-arretrato" class="imp-box"></div>
+  </section>
   <section id="tab-aiuto" style="display:none">
     <p class="muted" style="font-size:13px">Cosa fanno i pulsanti, i filtri e i simboli della dashboard. Questa pagina è solo un promemoria: non modifica nulla.</p>
 
@@ -304,18 +339,28 @@ PAGINA = """<!DOCTYPE html>
       <p><b>♻️ Riscalda clienti</b> — tutti gli scaduti da tempo: revisione probabilmente fatta altrove o auto cambiata. Selezionali e mettili in coda SMS/Brevo, oppure chiama: se ha cambiato auto usa "Auto venduta" e registra la nuova.</p>
       <p><b>📇 Dati mancanti</b> — veicoli senza data di riferimento: chiedi al cliente quando ha fatto l'ultima revisione e premi "Revisione fatta", così entrano in scadenzario.</p>
       <p><b>🎯 Con lead Tcar</b> — veicoli per cui esiste un lead Tcar aperto.</p>
+      <p><b>🚗 Più veicoli</b> — clienti che hanno più di un veicolo attivo (vedi il riquadro "Clienti con più veicoli" qui sotto). Le liste di chiamata non vengono filtrate: ogni vettura resta chiamabile.</p>
       <p class="muted"><b>📅 Vai al mese</b> mostra <b>tutte</b> le scadenze di un mese qualsiasi, anche futuro, ignorando i filtri qui sopra.</p>
     </div>
 
     <div class="cliente-card">
       <h3 style="margin:2px 0 8px">🏷️ Simboli e segnalazioni sulle righe</h3>
       <p><span class="badge b-lead">LEAD TCAR</span> il cliente ha un lead Tcar aperto su questo veicolo.</p>
-      <p><span class="badge b-avviso">cambio auto?</span> il cliente ha in anagrafica un veicolo più recente: forse non usa più questo.</p>
+      <p><span class="badge b-avviso">cambio auto?</span> il cliente ha in anagrafica un veicolo più recente: forse non usa più questo. (Resta come segnalazione per le chiamate; per gli SMS conta la regola dei "più veicoli" qui sotto.)</p>
+      <p><span class="badge b-multi">🚗×3</span> il cliente ha <b>più veicoli attivi</b> (qui 3). Cliccando si apre l'elenco delle sue vetture con lo stato SMS di ciascuna e la scelta a mano.</p>
+      <p><span class="badge b-sms-si">✉️ SMS sì</span> / <span class="badge b-sms-no">✉️ SMS no</span> accanto al 🚗: questo veicolo riceve (o non riceve) gli SMS e le email di Brevo.</p>
       <p><span class="badge b-avviso">♻️ possibile nuovo veicolo</span> scadenza superata da tempo: potrebbe aver cambiato auto.</p>
       <p><span class="badge b-tel">senza email</span> non ha un indirizzo email: non raggiungibile con Brevo.</p>
       <p><span class="badge b-tel">☎️ telefono mancante</span> / <span class="badge b-tel">tel. sospetto</span> / <span class="badge b-tel">tel. non valido</span> il numero in anagrafica è assente o poco affidabile: correggilo con la matita ✏️.</p>
       <p><span class="badge b-lead">📤 coda sms</span> / <span class="badge b-lead">📤 coda brevo</span> il veicolo è già nella coda di invio di quel canale.</p>
       <p><span class="badge b-esito">contattato</span> mostra l'esito dell'ultimo contatto registrato.</p>
+    </div>
+
+    <div class="cliente-card">
+      <h3 style="margin:2px 0 8px">🚗 Clienti con più veicoli: a chi va l'SMS</h3>
+      <p>Se un cliente ha più veicoli attivi, <b>di default l'SMS (e l'email Brevo) parte solo per il veicolo più recente</b> (la data di immatricolazione più alta). Gli altri non vengono messi in coda e non partono.</p>
+      <p>Per ogni vettura puoi scegliere a mano, dal riquadro che si apre cliccando <span class="badge b-multi">🚗×N</span> (anche in <b>Cerca cliente</b>): <b>Automatico</b> = regola di default · <b>Sì</b> = riceve l'SMS anche se non è la più recente · <b>No</b> = non riceve mai SMS.</p>
+      <p>La scelta si azzera da sola se il veicolo passa a un altro cliente. Un numero di cellulare riceve <b>un solo SMS per invio</b>, anche se è su più clienti.</p>
     </div>
 
     <div class="cliente-card">
@@ -334,6 +379,21 @@ PAGINA = """<!DOCTYPE html>
       <p><b>✉️ SMS / Email di prova</b> — chiede un numero o un indirizzo e manda un solo messaggio di prova con dati fittizi, senza toccare la coda: utile per controllare template e credenziali.</p>
       <p><b>✔️ Segna coda inviata oggi</b> — segna la coda come già spedita <b>quando l'hai inviata a mano</b> dal sito del servizio: non invia niente, registra soltanto.</p>
       <p><b>🗑 Svuota coda</b> — toglie dalla coda le voci non ancora inviate (gli invii già registrati restano nello storico).</p>
+      <p><span class="badge b-trattenuta">⛔ trattenuta</span> una voce già in coda che <b>non può più partire</b> (es. il punto vendita è stato escluso dopo averla inserita, il cliente è diventato flotta, non è il veicolo più recente, stesso numero di un altro SMS, testo oltre 160 caratteri). Resta in coda, visibile con il motivo, ma <b>non viene inviata né esportata</b>. Per farla partire correggi la causa (es. reincludi il punto vendita) oppure toglila con 🗑.</p>
+      <p>Quando aggiungi alla coda, i veicoli non inviabili vengono scartati e il messaggio ti dice quanti e perché.</p>
+    </div>
+
+    <div class="cliente-card">
+      <h3 style="margin:2px 0 8px">✉️ Il testo degli SMS</h3>
+      <p>Si modifica nella scheda <b>⚙️ Impostazioni</b>, con anteprima dal vivo. Segnaposto validi, scritti esattamente così (maiuscolo, graffe): <code>{NOME}</code> <code>{MODELLO}</code> <code>{TARGA}</code> <code>{MESE}</code>. Segnaposto sconosciuti o scritti male (<code>[targa]</code>, <code>{targa}</code>) vengono segnalati come errore e il testo non si salva; <code>{TEL_OFFICINA}</code> del testo predefinito va sostituito con il numero reale.</p>
+      <p><b>Limite 160 caratteri</b> (1 SMS). Se serve, il programma accorcia da solo (toglie il modello, poi accorcia il nome). Se non basta, il messaggio <b>non viene inviato</b>: resta in coda con il motivo "testo oltre 160 caratteri" e l'export lo segnala nella colonna Avviso.</p>
+      <p>Se un veicolo non ha la targa, sparisce anche la parola "targa" che la precede. Per i veicoli già scaduti (arretrato) si usa il testo arretrato, se esiste; altrimenti il testo normale.</p>
+    </div>
+
+    <div class="cliente-card">
+      <h3 style="margin:2px 0 8px">⚙️ Impostazioni e 🧹 Filtri</h3>
+      <p><b>⚙️ Impostazioni</b> — contiene solo i due testi SMS (normale e arretrato), con anteprima e contatore dei caratteri, blocco dei testi con errori, ripristino del testo predefinito e copia di riserva (<code>.bak</code>) del testo precedente. Credenziali e parametri degli invii (<code>config_invii.txt</code>) e cartella extra per le copie di sicurezza (<code>backup_percorso.txt</code>) non si cambiano da qui.</p>
+      <p><b>🧹 Filtri</b> — punti vendita esclusi, flotte, doppioni e veicoli duplicati.</p>
     </div>
   </section>
 </main>
@@ -491,15 +551,25 @@ async function caricaInvii() {
   document.getElementById('btn-verifica-brevo').style.display = cfg.brevo ? '' : 'none';
   document.getElementById('btn-invia-sms').style.display = cfg.sms ? '' : 'none';
   document.getElementById('btn-prova-sms').style.display = cfg.sms ? '' : 'none';
+  const avvisoTesto = document.getElementById('avviso-testo-coda');
+  avvisoTesto.style.display = r.avviso_testo ? '' : 'none';
+  avvisoTesto.textContent = r.avviso_testo ? '⚠️ ' + r.avviso_testo + ' — Finché il testo non è corretto (scheda ⚙️ Impostazioni) gli invii SMS sono bloccati.' : '';
   for (const canale of ['sms', 'brevo']) {
     const righe = r[canale];
-    document.getElementById('n-coda-' + canale).textContent = righe.filter(x => !x.inviato_il).length;
+    const inCoda = righe.filter(x => !x.inviato_il);
+    const trattenute = inCoda.filter(x => x.trattenuta).length;
+    document.getElementById('n-coda-' + canale).textContent = inCoda.length - trattenute;
+    const badgeTratt = document.getElementById('n-trattenute-' + canale);
+    badgeTratt.style.display = trattenute ? '' : 'none';
+    badgeTratt.textContent = trattenute ? '⛔ ' + trattenute + ' trattenute (non partono)' : '';
     document.querySelector('#tabella-coda-' + canale + ' tbody').innerHTML = righe.map(x => `
-      <tr style="${x.inviato_il ? 'opacity:.55' : ''}"><td><b>${esc(x.cliente)}</b></td>
+      <tr class="${x.trattenuta ? 'trattenuta' : ''}" style="${x.inviato_il ? 'opacity:.55' : ''}"><td><b>${esc(x.cliente)}</b></td>
       <td>${esc(canale === 'sms' ? x.telefono : x.email) || '<span class="badge b-tel">mancante</span>'}</td>
       <td>${esc((x.marca + ' ' + (x.modello || '')).trim())} ${esc(x.targa || x.telaio)}</td>
       <td>${x.scadenza || ''}</td><td>${(x.aggiunto_il || '').slice(0, 10)}</td>
-      <td>${x.inviato_il ? '✔️ ' + x.inviato_il.slice(0, 10) : '<span class="muted">in coda</span>'}</td>
+      <td>${x.inviato_il ? '✔️ ' + x.inviato_il.slice(0, 10)
+            : x.trattenuta ? '<span class="badge b-trattenuta" title="La voce resta in coda ma non viene inviata né esportata">⛔ trattenuta: ' + esc(x.motivo) + '</span>'
+            : '<span class="muted">in coda</span>'}</td>
       <td>${x.inviato_il ? '' : '<button class="btn-tel" title="Togli dalla coda" onclick="rimuoviDaCoda(' + x.id + ')">🗑</button>'}</td></tr>`).join('')
       || '<tr><td colspan="7" class="muted">Coda vuota: seleziona i clienti dalla lista chiamate.</td></tr>';
   }
@@ -521,6 +591,7 @@ function mostraChiamate() {
   document.getElementById('strumenti-arretrato').style.display = (FILTRO === 'COLD' || FILTRO === 'RISCALDA') ? '' : 'none';
   let sel = MESE ? CHIAMATE.filter(c => c.fase !== 'DATI_MANCANTI') : CHIAMATE.filter(c =>
     FILTRO === 'LEAD' ? c.lead :
+    FILTRO === 'MULTI' ? c.n_veicoli > 1 :
     FILTRO === 'COLD' ? (c.fase === 'ARRETRATO' && c.mai_contattato) :
     FILTRO === 'RISCALDA' ? c.fase === 'ARRETRATO' :
     FILTRO === 'DATI' ? c.fase === 'DATI_MANCANTI' :
@@ -533,6 +604,8 @@ function mostraChiamate() {
     (sel.length > 400 ? ' (mostro i primi 400)' : '') +
     (FILTRO === 'DATI' && !MESE ? " — manca la data: chiedi al cliente quando ha fatto l'ultima revisione e premi \\"Revisione fatta\\", il veicolo entra in scadenzario" : '') +
     (FILTRO === 'COLD' && !MESE ? ' — scadenza superata e mai contattati finora' : '') +
+    (FILTRO === 'MULTI' && !MESE ? ' — clienti con più veicoli: negli SMS entra solo il più recente, salvo tua scelta (🚗 nella colonna Segnalazioni)' : '') +
+    (FILTRO === 'SMS' && !MESE ? ' — SMS previsti: ' + sel.filter(c => c.sms_ok).length + ' (i veicoli non più recenti dei clienti con più auto sono esclusi, salvo scelta a mano)' : '') +
     (FILTRO === 'RISCALDA' && !MESE ? ' — scaduti da tempo: revisione probabilmente fatta altrove o auto cambiata. Seleziona e metti in coda SMS/Brevo, oppure chiama: se ha cambiato auto usa "Auto venduta" e registra la nuova' : '');
   const tb = document.querySelector('#tabella-chiamate tbody');
   tb.innerHTML = sel.slice(0, 400).map(c => `
@@ -552,6 +625,7 @@ function mostraChiamate() {
           ${c.fonte_file ? '<div class="muted">📄 ' + esc(c.fonte_file) + '</div>' : ''}</td>
       <td>${c.lead ? '<span class="badge b-lead">LEAD TCAR</span>' : ''}
           ${c.avviso ? '<span class="badge b-avviso">cambio auto?</span>' : ''}
+          ${c.n_veicoli > 1 ? badgeMulti(c) : ''}
           ${c.fase === 'ARRETRATO' ? '<span class="badge b-avviso">♻️ possibile nuovo veicolo</span>' : ''}
           ${FILTRO === 'RISCALDA' && !c.ha_email ? '<span class="badge b-tel">senza email</span>' : ''}
           ${c.ultimo_esito ? '<span class="badge b-esito">' + esc(c.ultimo_esito) + '</span>' : ''}</td>
@@ -563,6 +637,47 @@ function mostraChiamate() {
         <button onclick="nonPossiede(${c.veicolo_id})">Auto venduta</button>
       </div></td>
     </tr>`).join('');
+}
+
+function badgeMulti(c) {
+  const sms = c.sms_ok
+    ? '<span class="badge b-sms-si" title="Questo veicolo riceve gli SMS">✉️ SMS sì' + (c.sms_scelta === 1 ? ' (scelto)' : '') + '</span>'
+    : '<span class="badge b-sms-no" title="' + (c.sms_scelta === 0 ? 'Escluso a mano dagli SMS' : 'Non è il veicolo più recente: niente SMS') + '">✉️ SMS no' + (c.sms_scelta === 0 ? ' (scelto)' : '') + '</span>';
+  return '<div><button class="badge b-multi" title="Il cliente ha ' + c.n_veicoli + ' veicoli: clicca per vederli e scegliere a quali veicoli mandare gli SMS" onclick="apriVetture(' + c.cliente_id + ')">🚗×' + c.n_veicoli + '</button> ' + sms + '</div>';
+}
+function selettoreSms(v) {
+  const val = (v.sms_scelta === null || v.sms_scelta === undefined) ? '' : String(v.sms_scelta);
+  return '<select onchange="scegliSms(' + v.id + ', this.value)" title="Automatico = solo il veicolo più recente del cliente">' +
+    '<option value=""' + (val === '' ? ' selected' : '') + '>Automatico</option>' +
+    '<option value="1"' + (val === '1' ? ' selected' : '') + '>Sì</option>' +
+    '<option value="0"' + (val === '0' ? ' selected' : '') + '>No</option></select>';
+}
+async function scegliSms(veicoloId, valore) {
+  const r = await api('/api/sms-scelta', {veicolo_id: veicoloId, valore: valore === '' ? null : parseInt(valore, 10)});
+  if (r.errore) { alert(r.errore); return; }
+  if (document.getElementById('dlg-vetture').open) await caricaVetture();
+  carica();
+}
+let VETTURE_CLIENTE = null;
+async function apriVetture(clienteId) {
+  VETTURE_CLIENTE = clienteId;
+  await caricaVetture();
+  document.getElementById('dlg-vetture').showModal();
+}
+async function caricaVetture() {
+  const r = await api('/api/veicoli-cliente?cliente_id=' + VETTURE_CLIENTE);
+  if (r.errore) { alert(r.errore); return; }
+  document.getElementById('vt-titolo').textContent = '🚗 Vetture di ' + r.cliente;
+  document.querySelector('#vt-tabella tbody').innerHTML = r.veicoli.map(v => {
+    const stato = !v.in_gestione ? '<span class="muted">' + esc(v.stato) + '</span>'
+      : v.sms_ok ? '<span class="badge b-sms-si">✉️ SMS sì' + (v.sms_scelta === 1 ? ' (scelto)' : v.e_piu_recente ? ' (più recente)' : '') + '</span>'
+      : '<span class="badge b-sms-no">✉️ SMS no</span><div class="muted">' + esc(v.motivo) + '</div>';
+    return '<tr style="' + (v.in_gestione ? '' : 'opacity:.6') + '"><td><b>' + esc((v.marca + ' ' + v.modello).trim()) + '</b>' +
+      (v.e_piu_recente ? ' <span class="badge b-lead">più recente</span>' : '') + '</td>' +
+      '<td>' + esc(v.targa) + '<div class="muted">' + esc(v.telaio) + '</div></td>' +
+      '<td>' + (v.immatricolazione || '—') + '</td><td>' + (v.scadenza || '—') + '</td><td>' + stato + '</td>' +
+      '<td>' + (v.in_gestione ? selettoreSms(v) : '') + '</td></tr>';
+  }).join('') || '<tr><td colspan="6" class="muted">Nessun veicolo.</td></tr>';
 }
 
 async function modificaTelefono(veicoloId, attuale) {
@@ -778,6 +893,7 @@ async function eseguiCerca() {
       <div class="cliente-card">
         <b>${esc(c.nome)}</b> <span class="muted">${esc(c.telefono)} ${esc(c.email)}</span>
         <button class="btn-tel" title="Correggi telefono" onclick="modificaTelefonoCliente(${c.id}, '${esc(c.telefono || '').replace(/'/g, '')}')">✏️</button>
+        ${c.n_veicoli > 1 ? '<button class="badge b-multi" title="Il cliente ha più veicoli: clicca per scegliere a quali veicoli mandare gli SMS" onclick="apriVetture(' + c.cliente_id + ')">🚗×' + c.n_veicoli + '</button>' : ''}
         <span class="azioni" style="display:inline-flex;gap:6px;margin-left:8px">
           <button onclick="assegnaAuto(${c.id}, '${esc(c.nome).replace(/'/g, '')}')">🔁 Assegna auto (targa/telaio)</button>
           <button onclick="nuovoVeicolo(${c.id}, '${esc(c.nome).replace(/'/g, '')}')">➕ Nuova auto</button>
@@ -790,6 +906,7 @@ async function eseguiCerca() {
             ${v.attivo ? `<button onclick="revisioneFatta(${v.id})">Revisione fatta</button>
             <button onclick="nonPossiede(${v.id})">Auto venduta</button>` : ''}
           </span>
+          ${v.attivo ? '<span style="margin-left:8px">✉️ SMS: ' + selettoreSms(v) + (v.sms_ok ? ' <span class="badge b-sms-si">sì</span>' : ' <span class="badge b-sms-no">no</span>') + '</span>' : ''}
           ${v.eventi.map(ev => '<div class="muted" style="margin-left:22px">• ' + esc(ev) + '</div>').join('')}
         </div>`).join('')}
       </div>`).join('') + (r.lead.length ? '<h4 style="margin:14px 0 6px">🎯 Lead Tcar non nei nostri veicoli</h4>' + r.lead.map(l => `
@@ -844,14 +961,93 @@ async function caricaStat() {
     x.nostri + '</td><td>' + x.esterni + '</td></tr>').join('');
 }
 
+// ---- Scheda Impostazioni -------------------------------------------------
+let IMP = null;
+const TIMER_ANT = {};
+const TESTI_INFO = {
+  normale: {titolo: '✉️ Testo SMS normale', nota: "Primo avviso (revisione tra 2 mesi): è il testo delle liste SMS, della coda e dell'invio automatico."},
+  arretrato: {titolo: '♻️ Testo SMS arretrato', nota: "Per i veicoli con revisione già scaduta. In coda e nell'invio automatico, se questo testo non esiste si usa quello normale."}
+};
+async function caricaImpostazioni() {
+  IMP = await api('/api/impostazioni');
+  ['normale', 'arretrato'].forEach(disegnaTesto);
+}
+function disegnaTesto(q) {
+  const info = TESTI_INFO[q], t = IMP.sms.testi[q];
+  const box = document.getElementById('imp-testo-' + q);
+  box.innerHTML =
+    '<h3>' + info.titolo + ' <span class="muted">(' + esc(t.file) + (t.esiste ? '' : ' — non ancora creato: qui c\\u0027è il predefinito') + ')</span></h3>' +
+    '<div class="muted">' + info.nota + ' Massimo ' + IMP.sms.max + ' caratteri a messaggio.</div>' +
+    '<div class="imp-segnaposto" style="margin:8px 0 4px">Segnaposto validi (clicca per inserire): ' +
+      IMP.sms.segnaposto.map(p => '<button type="button" class="seg" data-p="' + p + '">' + p + '</button>').join('') + '</div>' +
+    '<textarea id="imp-ta-' + q + '" spellcheck="false"></textarea>' +
+    '<div class="muted" id="imp-conta-' + q + '"></div>' +
+    '<div class="imp-anteprima"><b>Anteprima</b> <span class="muted">con un veicolo di esempio inventato: <span id="imp-esempio-' + q + '"></span></span>' +
+      '<div class="msg" id="imp-msg-' + q + '"></div><div id="imp-len-' + q + '"></div>' +
+      '<div class="muted" id="imp-notarga-' + q + '"></div><div class="imp-errori" id="imp-err-' + q + '"></div></div>' +
+    '<div style="margin-top:8px"><button type="button" class="principale" id="imp-salva-' + q + '">💾 Salva testo</button> ' +
+      '<button type="button" id="imp-ripr-' + q + '">↩️ Ripristina testo predefinito</button> <span id="imp-esito-' + q + '" class="muted"></span></div>';
+  const ta = document.getElementById('imp-ta-' + q);
+  ta.value = t.testo;
+  ta.addEventListener('input', () => anteprimaTesto(q));
+  box.querySelectorAll('.seg').forEach(b => b.addEventListener('click', () => inserisciSegnaposto(q, b.dataset.p)));
+  document.getElementById('imp-salva-' + q).addEventListener('click', () => salvaTesto(q));
+  document.getElementById('imp-ripr-' + q).addEventListener('click', () => ripristinaTesto(q));
+  anteprimaTesto(q);
+}
+function inserisciSegnaposto(q, segnaposto) {
+  const ta = document.getElementById('imp-ta-' + q);
+  const a = ta.selectionStart, b = ta.selectionEnd;
+  ta.value = ta.value.slice(0, a) + segnaposto + ta.value.slice(b);
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = a + segnaposto.length;
+  anteprimaTesto(q);
+}
+function anteprimaTesto(q) {
+  const ta = document.getElementById('imp-ta-' + q);
+  document.getElementById('imp-conta-' + q).textContent = ta.value.length + ' caratteri nel testo (il messaggio finale, con nome, modello, targa e mese, è nell\\u0027anteprima)';
+  clearTimeout(TIMER_ANT[q]);
+  TIMER_ANT[q] = setTimeout(async () => {
+    const r = await api('/api/impostazioni', {azione: 'anteprima', quale: q, testo: ta.value});
+    const errori = r.errori || [];
+    document.getElementById('imp-esempio-' + q).textContent = r.esempio || '';
+    document.getElementById('imp-msg-' + q).innerHTML = r.messaggio ? esc(r.messaggio) : '<span class="muted">(correggi gli errori per vedere il messaggio)</span>';
+    document.getElementById('imp-len-' + q).innerHTML = !r.messaggio ? '' :
+      '<span class="' + (r.oltre_limite ? 'oltre' : '') + '">' + r.caratteri + ' caratteri su ' + r.max + '</span>' +
+      (r.oltre_limite ? ' <span class="oltre">⚠️ OLTRE IL LIMITE: questo messaggio non verrebbe inviato (resterebbe in coda)</span>' : ' ✔️ entro il limite') +
+      (r.variante && !r.oltre_limite ? ' <span class="muted">· per stare nel limite è stato accorciato: ' + esc(r.variante) + '</span>' : '');
+    document.getElementById('imp-notarga-' + q).textContent = r.messaggio ? 'Senza targa: ' + r.messaggio_senza_targa + ' (' + r.caratteri_senza_targa + ' caratteri)' : '';
+    document.getElementById('imp-err-' + q).innerHTML = errori.map(e => '⛔ ' + esc(e)).join('<br>');
+    document.getElementById('imp-salva-' + q).disabled = errori.length > 0;
+  }, 200);
+}
+async function salvaTesto(q) {
+  const ta = document.getElementById('imp-ta-' + q), esito = document.getElementById('imp-esito-' + q);
+  const r = await api('/api/impostazioni', {azione: 'salva_testo', quale: q, testo: ta.value});
+  if (!r.ok) { esito.className = 'imp-errori'; esito.textContent = r.errore || 'Errore nel salvataggio.'; return; }
+  IMP = r.impostazioni;
+  esito.className = 'muted';
+  esito.textContent = r.salvato ? '✔️ Salvato. Il testo precedente è nella copia di riserva ' + IMP.sms.testi[q].file + '.bak' : 'Nessuna modifica da salvare.';
+  ta.value = IMP.sms.testi[q].testo;
+  anteprimaTesto(q);
+}
+function ripristinaTesto(q) {
+  document.getElementById('imp-ta-' + q).value = IMP.sms.testi[q].predefinito;
+  anteprimaTesto(q);
+  const esito = document.getElementById('imp-esito-' + q);
+  esito.className = 'muted';
+  esito.textContent = 'Caricato il testo predefinito (non ancora salvato). Se contiene {TEL_OFFICINA}, scrivi al suo posto il numero reale dell\\u0027officina prima di salvare.';
+}
+
 document.querySelectorAll('nav button').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('nav button').forEach(x => x.classList.remove('attivo'));
   b.classList.add('attivo');
-  ['chiamate','recupero','cerca','invii','stat','filtri','aiuto'].forEach(t => document.getElementById('tab-' + t).style.display = (t === b.dataset.tab ? '' : 'none'));
+  ['chiamate','recupero','cerca','invii','stat','filtri','impostazioni','aiuto'].forEach(t => document.getElementById('tab-' + t).style.display = (t === b.dataset.tab ? '' : 'none'));
   if (b.dataset.tab === 'recupero') caricaRecupero();
   if (b.dataset.tab === 'filtri') caricaFiltri();
   if (b.dataset.tab === 'invii') caricaInvii();
   if (b.dataset.tab === 'stat') caricaStat();
+  if (b.dataset.tab === 'impostazioni') caricaImpostazioni();
 }));
 document.querySelectorAll('.filtri button[data-f]').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('.filtri button[data-f]').forEach(x => x.classList.remove('attivo'));
@@ -896,6 +1092,14 @@ def _riassunto_invio(canale: str, esito: dict) -> str:
         parti.append(f"{esito['saltati_senza_email']} senza indirizzo email (restano in coda)")
     if esito.get("saltati_senza_numero"):
         parti.append(f"{esito['saltati_senza_numero']} senza cellulare valido (restano in coda)")
+    if esito.get("saltati_numero_doppio"):
+        parti.append(f"{esito['saltati_numero_doppio']} con lo stesso numero di un altro SMS (restano in coda)")
+    if esito.get("saltati_testo_lungo"):
+        parti.append(f"{esito['saltati_testo_lungo']} con testo oltre 160 caratteri (restano in coda)")
+    trattenute = esito.get("trattenute") or {}
+    if trattenute:
+        parti.append(f"{sum(trattenute.values())} trattenute, non inviabili (restano in coda): "
+                     + ", ".join(f"{motivo} ({n})" for motivo, n in trattenute.items()))
     errori = esito.get("errori") or []
     if errori:
         parti.append(f"{len(errori)} errori:\n- " + "\n- ".join(errori))
@@ -932,6 +1136,7 @@ def crea_handler(percorso_db: Path):
         if "dati_mancanti" not in cache:
             from .telefoni import valuta_campo
             righe = []
+            n_veicoli, _ = raggruppa_veicoli_cliente(conn_condivisa)
             for r in database.veicoli_dati_mancanti(conn_condivisa):
                 stato_tel, _, motivo = valuta_campo(r["telefono"] or "")
                 if stato_tel not in ("cellulare", "fisso"):
@@ -947,6 +1152,8 @@ def crea_handler(percorso_db: Path):
                     "telefono_stato": stato_tel, "telefono_motivo": motivo,
                     "fonte_file": r["file_origine"] or "", "in_coda": [],
                     "mai_contattato": True,
+                    "cliente_id": r["cliente_id"], "n_veicoli": n_veicoli.get(r["cliente_id"], 0),
+                    "e_piu_recente": False, "sms_ok": False, "sms_scelta": None,
                 })
             righe.sort(key=lambda x: (x["telefono_stato"] != "cellulare", x["cliente"]))
             cache["dati_mancanti"] = righe
@@ -994,7 +1201,7 @@ def crea_handler(percorso_db: Path):
                         lista = da_contattare(scadenze_cache())
                         lead = conn.execute("SELECT COUNT(*) AS n FROM lead_tcar WHERE veicolo_id IS NOT NULL").fetchone()["n"]
                         _json(self, {
-                            "sms": sum(1 for s in lista if s.fase == "SMS" and s.ultimo_esito != "sms_inviato"),
+                            "sms": sum(1 for s in lista if s.fase == "SMS" and s.ultimo_esito != "sms_inviato" and s.sms_ok),
                             "chiamate": sum(1 for s in lista if s.fase == "CHIAMATA"),
                             "mese_corrente": sum(1 for s in lista if s.fase == "MESE_CORRENTE"),
                             "cold": sum(1 for s in lista if s.fase == "ARRETRATO" and s.mai_contattato),
@@ -1031,6 +1238,9 @@ def crea_handler(percorso_db: Path):
                             "in_coda": in_coda.get(s.veicolo_id, []),
                             "mai_contattato": s.mai_contattato,
                             "ha_email": bool(s.email),
+                            "cliente_id": s.cliente_id, "n_veicoli": s.n_veicoli,
+                            "e_piu_recente": s.e_piu_recente, "sms_ok": s.sms_ok,
+                            "sms_scelta": s.sms_scelta,
                         } for s in lista] + ([] if mese else dati_mancanti_cache())})
                     elif url.path == "/api/sms.xlsx":
                         from .sms import (TESTO_ARRETRATO_PREDEFINITO, TESTO_PREDEFINITO,
@@ -1061,41 +1271,31 @@ def crea_handler(percorso_db: Path):
                             clienti.append(d)
                         _json(self, {"clienti": clienti})
                     elif url.path == "/api/code":
+                        # Le voci trattenute (veicolo non più inviabile, stesso numero,
+                        # testo oltre 160 caratteri) restano visibili con il loro motivo.
+                        righe_sms = database.coda_invio(conn, "sms", solo_in_coda=False)
+                        avviso_testo = ""
+                        try:
+                            testi = sms.testi_sms(percorso_db.parent)
+                            sms.controlla_testi(testi, [r["scadenza"] for r in righe_sms if not r["inviato_il"]])
+                            sms.annota_coda_sms(righe_sms, testi, blocca_oltre_limite=True)
+                        except ValueError as e:
+                            avviso_testo = str(e)   # testo non valido: gli invii SMS sono bloccati
                         _json(self, {
-                            "sms": [dict(r) for r in database.coda_invio(conn, "sms", solo_in_coda=False)[:400]],
-                            "brevo": [dict(r) for r in database.coda_invio(conn, "brevo", solo_in_coda=False)[:400]],
+                            "sms": righe_sms[:400],
+                            "brevo": database.coda_invio(conn, "brevo", solo_in_coda=False)[:400],
+                            "avviso_testo": avviso_testo,
                         })
                     elif url.path == "/api/coda.xlsx":
-                        from datetime import date as date_mod
-
-                        from .scadenze import ScadenzaVeicolo
-                        from .sms import (TESTO_PREDEFINITO, _cellulare, _componi,
-                                          _testo_template, controlla_template, crea_excel_smscafe)
-                        righe_coda = database.coda_invio(conn, "sms", solo_in_coda=True)
-                        testo = _testo_template(percorso_db.parent / "sms_testo.txt", TESTO_PREDEFINITO)
+                        # Solo le voci inviabili (le trattenute restano in coda, non nel file).
+                        righe_coda = database.coda_invio(conn, "sms", solo_in_coda=True, solo_inviabili=True)
+                        testi = sms.testi_sms(percorso_db.parent)
                         try:
-                            controlla_template(testo)
+                            sms.controlla_testi(testi, [r["scadenza"] for r in righe_coda])
                         except ValueError as e:
                             return _json(self, {"errore": str(e)}, 400)
-                        righe = []
-                        for r in righe_coda:
-                            numero = _cellulare(r["telefono"] or "")
-                            if not numero:
-                                continue
-                            finta = ScadenzaVeicolo(
-                                veicolo_id=r["veicolo_id"], telaio=r["telaio"] or "",
-                                marca=r["marca"] or "", modello=r["modello"] or "",
-                                punto_vendita="", cliente=r["cliente"], telefono=numero,
-                                data_immatricolazione=None, fonte_data="", ultima_revisione=None,
-                                scadenza=date_mod.fromisoformat(r["scadenza"]) if r["scadenza"] else None,
-                                giorni_rimanenti=None, stato="", ultimo_esito="",
-                                targa=r["targa"] or "")
-                            righe.append({"telefono": numero, "nome": r["cliente"],
-                                          "targa": r["targa"] or "",
-                                          "scadenza": (date_mod.fromisoformat(r["scadenza"]).strftime("%d/%m/%Y")
-                                                       if r["scadenza"] else ""),
-                                          "messaggio": _componi(testo, finta)})
-                        corpo = crea_excel_smscafe(righe, testo)
+                        righe = sms.righe_export_coda(righe_coda, testi)
+                        corpo = sms.crea_excel_smscafe(righe, testi["normale"], testi["arretrato"])
                         self.send_response(200)
                         self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                         self.send_header("Content-Disposition", 'attachment; filename="coda_sms_smscafe.xlsx"')
@@ -1104,18 +1304,15 @@ def crea_handler(percorso_db: Path):
                         self.wfile.write(corpo)
                     elif url.path == "/api/coda.csv":
                         canale = parse_qs(url.query).get("canale", ["sms"])[0]
-                        righe = database.coda_invio(conn, canale, solo_in_coda=True)
+                        righe = database.coda_invio(conn, canale, solo_in_coda=True, solo_inviabili=True)
                         import csv as csv_mod
                         import io
                         buf = io.StringIO()
                         w = csv_mod.writer(buf, delimiter=";")
                         if canale == "sms":
-                            from .sms import TESTO_PREDEFINITO, _componi, _testo_template, _cellulare, controlla_template
-                            from .scadenze import ScadenzaVeicolo
-                            from datetime import date as date_mod
-                            testo = _testo_template(percorso_db.parent / "sms_testo.txt", TESTO_PREDEFINITO)
+                            testi = sms.testi_sms(percorso_db.parent)
                             try:
-                                controlla_template(testo)
+                                sms.controlla_testi(testi, [r["scadenza"] for r in righe])
                             except ValueError as e:
                                 corpo = str(e).encode("utf-8")
                                 self.send_response(400)
@@ -1124,21 +1321,10 @@ def crea_handler(percorso_db: Path):
                                 self.end_headers()
                                 self.wfile.write(corpo)
                                 return
-                            w.writerow(["Telefono", "Nome", "Targa", "Scadenza", "Messaggio", "Caratteri"])
-                            for r in righe:
-                                numero = _cellulare(r["telefono"] or "")
-                                if not numero:
-                                    continue
-                                finta = ScadenzaVeicolo(
-                                    veicolo_id=r["veicolo_id"], telaio=r["telaio"] or "",
-                                    marca=r["marca"] or "", modello=r["modello"] or "",
-                                    punto_vendita="", cliente=r["cliente"], telefono=numero,
-                                    data_immatricolazione=None, fonte_data="", ultima_revisione=None,
-                                    scadenza=date_mod.fromisoformat(r["scadenza"]) if r["scadenza"] else None,
-                                    giorni_rimanenti=None, stato="", ultimo_esito="",
-                                    targa=r["targa"] or "")
-                                msg = _componi(testo, finta)
-                                w.writerow([numero, r["cliente"], r["targa"] or "", r["scadenza"] or "", msg, len(msg)])
+                            w.writerow(["Telefono", "Nome", "Targa", "Scadenza", "Messaggio", "Caratteri", "Avviso"])
+                            for r in sms.righe_export_coda(righe, testi):
+                                w.writerow([r["telefono"], r["nome"], r["targa"], r["scadenza"], r["messaggio"],
+                                            len(r["messaggio"]), sms.MOTIVO_TESTO_LUNGO if r["oltre_160"] else ""])
                             nome_file = "coda_sms_smscafe.csv"
                         else:
                             w.writerow(["EMAIL", "NOME", "TARGA", "MODELLO", "SCADENZA_REVISIONE"])
@@ -1172,6 +1358,11 @@ def crea_handler(percorso_db: Path):
                         clienti, troncato = self._cerca(conn, q, scadenze_cache(True))
                         _json(self, {"clienti": clienti, "troncato": troncato,
                                      "lead": self._cerca_lead(conn, q)})
+                    elif url.path == "/api/veicoli-cliente":
+                        self._veicoli_cliente(conn, parse_qs(url.query).get("cliente_id", [""])[0],
+                                              scadenze_cache(True))
+                    elif url.path == "/api/impostazioni":
+                        _json(self, impostazioni.leggi(percorso_db.parent))
                     elif url.path == "/api/in-arrivo":
                         _json(self, {"files": in_arrivo.elenca(cartella_arrivo, conn)})
                     elif url.path == "/api/invii-config":
@@ -1216,10 +1407,31 @@ def crea_handler(percorso_db: Path):
                         canale = dati.get("canale", "sms")
                         scadenze_map = {s.veicolo_id: s.scadenza.isoformat() if s.scadenza else ""
                                         for s in scadenze_cache(True) if s.veicolo_id in set(ids)}
-                        n = database.aggiungi_a_coda(conn, ids, canale, scadenze_map)
+                        esito = database.aggiungi_a_coda(conn, ids, canale, scadenze_map)
                         invalida()
-                        _json(self, {"ok": True, "messaggio": f"{n} clienti aggiunti alla coda {canale.upper()}"
-                                     + (f" ({len(ids) - n} erano già in coda)" if n < len(ids) else "") + "."})
+                        msg = f"{esito['aggiunti']} clienti aggiunti alla coda {canale.upper()}"
+                        if esito["gia_in_coda"]:
+                            msg += f" ({esito['gia_in_coda']} erano già in coda)"
+                        msg += "."
+                        if esito["scartati"]:
+                            msg += (f"\n{esito['scartati']} NON aggiunti perché non inviabili:\n- "
+                                    + "\n- ".join(f"{motivo}: {quanti}" for motivo, quanti in esito["motivi"].items()))
+                        _json(self, {"ok": True, "messaggio": msg, **esito})
+                    elif self.path == "/api/sms-scelta":
+                        valore = dati.get("valore")
+                        try:
+                            database.imposta_sms_scelta(conn, int(dati.get("veicolo_id", 0)), valore)
+                        except (ValueError, TypeError) as e:
+                            return _json(self, {"errore": str(e)}, 400)
+                        invalida()
+                        _json(self, {"ok": True})
+                    elif self.path == "/api/impostazioni":
+                        try:
+                            risposta = impostazioni.applica(percorso_db.parent, dati)
+                        except ValueError as e:
+                            return _json(self, {"ok": False, "errore": str(e)}, 400)
+                        invalida()
+                        _json(self, risposta)
                     elif self.path == "/api/coda-inviata":
                         n = database.segna_coda_inviata(conn, dati.get("canale", "sms"))
                         invalida()
@@ -1315,12 +1527,32 @@ def crea_handler(percorso_db: Path):
                     if not invii.stato(cfg).get(canale):
                         return _json(self, {"errore": f"Modulo {canale} non installato o non configurato "
                                                       "(dati/config_invii.txt)."}, 400)
-                    righe = [dict(r) for r in database.coda_invio(conn, canale, solo_in_coda=True)]
+                    # Ricontrollo d'invio: parte solo chi è ancora inviabile adesso
+                    # (punto vendita escluso dopo l'inserimento, flotta, veicolo non
+                    # più il più recente, stesso numero, testo oltre 160 caratteri).
+                    # Le voci trattenute NON si cancellano: restano in coda.
+                    tutte = database.coda_invio(conn, canale, solo_in_coda=True)
+                    if canale == "sms":
+                        try:
+                            testi = sms.testi_sms(percorso_db.parent)
+                            sms.controlla_testi(testi, [r["scadenza"] for r in tutte])
+                            sms.annota_coda_sms(tutte, testi, blocca_oltre_limite=True)
+                        except ValueError:
+                            pass   # testo non valido: lo segnala invii.invia, che si ferma
+                    righe = [r for r in tutte if not r["trattenuta"]]
+                    trattenute: dict[str, int] = {}
+                    for r in tutte:
+                        if r["trattenuta"]:
+                            trattenute[r["motivo"]] = trattenute.get(r["motivo"], 0) + 1
                 if not righe:
+                    if trattenute:
+                        return _json(self, {"inviati": 0, "salvati": 0, "trattenute": trattenute,
+                                            "messaggio": _riassunto_invio(canale, {"trattenute": trattenute})})
                     return _json(self, {"inviati": 0, "salvati": 0, "messaggio": "Coda vuota."})
 
                 # I/O di rete con lock rilasciato: la dashboard resta reattiva.
                 esito = invii.invia(canale, righe, cfg, percorso_db.parent)
+                esito["trattenute"] = trattenute
 
                 with _lock:
                     conn = self._conn()
@@ -1401,6 +1633,8 @@ def crea_handler(percorso_db: Path):
                     esito = database.importa_righe(conn, righe, nome, pv)
                     dettaglio = (f"WinDrakkar CCF: {esito['righe']} righe, {esito['nuovi']} veicoli nuovi, "
                                  f"{esito['aggiornati']} aggiornati")
+                    if esito["trasferiti"]:
+                        dettaglio += f", {len(esito['trasferiti'])} veicoli passati a un nuovo proprietario"
                 else:
                     from .parser_immatricolazioni import leggi_file_immatricolazioni
                     righe = leggi_file_immatricolazioni(percorso)
@@ -1410,6 +1644,8 @@ def crea_handler(percorso_db: Path):
                                      f"{esito['date_aggiornate']} date aggiornate, "
                                      f"{esito['nuovi']} veicoli nuovi, "
                                      f"{esito['targhe_aggiunte']} targhe aggiunte")
+                        if esito["trasferiti"]:
+                            dettaglio += f", {len(esito['trasferiti'])} veicoli passati a un nuovo proprietario"
                         if esito["divergenze"]:
                             dettaglio += f", {len(esito['divergenze'])} divergenze data da verificare"
                     else:
@@ -1424,6 +1660,8 @@ def crea_handler(percorso_db: Path):
                         dettaglio = (f"storico/usato: {esito['righe']} righe, "
                                      f"{esito['nuovi']} veicoli nuovi, {esito['aggiornati']} aggiornati, "
                                      f"{esito['revisioni']} revisioni/scadenze registrate")
+                        if esito["trasferiti"]:
+                            dettaglio += f", {len(esito['trasferiti'])} veicoli passati a un nuovo proprietario"
                 invalida_cache()
                 _json(self, {"ok": True, "dettaglio": dettaglio})
             except Exception as e:
@@ -1571,6 +1809,39 @@ def crea_handler(percorso_db: Path):
                    else f"Veicolo intestato a {nome_cliente}" + (f" (prima: {esito['da']})." if esito["da"] else "."))
             _json(self, {"ok": True, "messaggio": msg, "veicolo_id": esito["veicolo_id"]})
 
+        def _veicoli_cliente(self, conn, cliente_id, scadenze_tutte):
+            """Tutte le vetture di un cliente con scadenza e stato SMS (riquadro "più veicoli")."""
+            try:
+                cid = int(cliente_id)
+            except (TypeError, ValueError):
+                return _json(self, {"errore": "cliente non valido"}, 400)
+            cliente = conn.execute("SELECT id, nome FROM clienti WHERE id = ?", (cid,)).fetchone()
+            if not cliente:
+                return _json(self, {"errore": "cliente non trovato"}, 404)
+            scadenze = {s.veicolo_id: s for s in scadenze_tutte}
+            vecchi = conn.execute(
+                "SELECT * FROM veicoli WHERE cliente_id = ? ORDER BY IFNULL(data_immatricolazione,'') DESC, id DESC",
+                (cid,)).fetchall()
+            inviabili = database.veicoli_inviabili(conn, [v["id"] for v in vecchi])
+            veicoli = []
+            for v in vecchi:
+                s = scadenze.get(v["id"])
+                in_gestione = bool(v["attivo"]) and not v["archiviato"]
+                veicoli.append({
+                    "id": v["id"], "marca": v["marca"] or "", "modello": v["modello"] or "",
+                    "targa": v["targa"] or "", "telaio": v["telaio"] or "",
+                    "immatricolazione": (date.fromisoformat(v["data_immatricolazione"]).strftime("%d/%m/%Y")
+                                         if v["data_immatricolazione"] else ""),
+                    "scadenza": s.scadenza.strftime("%d/%m/%Y") if s and s.scadenza else "",
+                    "in_gestione": in_gestione,
+                    "stato": ("" if in_gestione else ("archiviato" if v["attivo"] else "dismesso")),
+                    "e_piu_recente": bool(s.e_piu_recente) if s else False,
+                    "sms_scelta": v["sms_scelta"],
+                    "sms_ok": not inviabili.get(v["id"], ""),
+                    "motivo": inviabili.get(v["id"], ""),
+                })
+            return _json(self, {"cliente_id": cid, "cliente": cliente["nome"], "veicoli": veicoli})
+
         @staticmethod
         def _cerca_lead(conn, q):
             """Lead Tcar non agganciati a veicoli nostri: non hanno una scheda
@@ -1640,9 +1911,14 @@ def crea_handler(percorso_db: Path):
                         "archiviato": bool(v["archiviato"]),
                         "scadenza": s.scadenza.strftime("%d/%m/%Y") if s and s.scadenza and v["attivo"] and not v["archiviato"] else "",
                         "eventi": eventi,
+                        "e_piu_recente": bool(s.e_piu_recente) if s else False,
+                        "sms_ok": bool(s.sms_ok) if s else False,
+                        "sms_scelta": v["sms_scelta"],
                     })
-                out.append({"id": c["id"], "nome": c["nome"], "telefono": c["telefono"] or "",
-                            "email": c["email"] or "", "veicoli": veicoli})
+                n_veicoli = max((scadenze[v["id"]].n_veicoli for v in veicoli if v["id"] in scadenze), default=0)
+                out.append({"id": c["id"], "cliente_id": c["id"], "nome": c["nome"],
+                            "telefono": c["telefono"] or "", "email": c["email"] or "",
+                            "n_veicoli": n_veicoli, "veicoli": veicoli})
             return out, troncato
 
     return Handler

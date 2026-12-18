@@ -42,14 +42,34 @@ def _testo_template(percorso: Path, predefinito: str) -> str:
 from .telefoni import cellulare_valido as _cellulare
 
 
+# Segnaposto del testo SMS. {MARCA} è accettato solo per compatibilità con i
+# vecchi file di testo (viene sempre sostituito con il vuoto).
+SEGNAPOSTO_VALIDI = ("{NOME}", "{MODELLO}", "{TARGA}", "{MESE}")
+_SEGNAPOSTO_ACCETTATI = set(SEGNAPOSTO_VALIDI) | {"{MARCA}"}
+_RE_PAROLA_TARGA = re.compile(r"\btarga\b\s*:?\s*\{TARGA\}", re.IGNORECASE)
+
+
+def _senza_targa(testo: str) -> str:
+    """Toglie "targa {TARGA}" (la parola e il segnaposto) per i veicoli senza targa."""
+    return _RE_PAROLA_TARGA.sub("", testo)
+
+
+def _pulisci(msg: str) -> str:
+    return re.sub(r"\s{2,}", " ", msg).replace(" ,", ",").strip()
+
+
 def _sostituisci(testo: str, nome: str, modello: str, s: ScadenzaVeicolo) -> str:
     mese = f"{MESI_IT[s.scadenza.month]} {s.scadenza.year}" if s.scadenza else ""
+    targa = (s.targa or "").strip()
+    if not targa:
+        # niente targa: sparisce anche la parola "targa" che la precede
+        testo = _senza_targa(testo)
     msg = (testo.replace("{NOME}", nome)
                .replace("{MARCA}", "")
                .replace("{MODELLO}", modello)
-               .replace("{TARGA}", s.targa)
+               .replace("{TARGA}", targa)
                .replace("{MESE}", mese))
-    return re.sub(r"\s{2,}", " ", msg).replace(" ,", ",").strip()
+    return _pulisci(msg)
 
 
 def _modello_leggibile(modello: str) -> str:
@@ -61,12 +81,11 @@ def _modello_leggibile(modello: str) -> str:
     return (nome or "auto").title()
 
 
-def _componi(testo: str, s: ScadenzaVeicolo) -> str:
-    """Compone il messaggio restando entro MAX_SMS caratteri.
+VARIANTI_TESTO = ("testo completo", "senza il modello (solo \"auto\")", "nome accorciato a due parole")
 
-    Se il testo pieno sfora, accorcia per gradi: prima toglie il modello
-    (resta la targa a identificare il veicolo), poi riduce il nome alle
-    prime due parole. Il nome del cliente e il mittente non si toccano."""
+
+def componi_con_variante(testo: str, s: ScadenzaVeicolo) -> tuple[str, bool, int]:
+    """Come componi, più l'indice (in VARIANTI_TESTO) della variante usata."""
     nome_pieno = s.cliente.title()
     nome_corto = " ".join(nome_pieno.split()[:2])
     varianti = [
@@ -74,22 +93,161 @@ def _componi(testo: str, s: ScadenzaVeicolo) -> str:
         (nome_pieno, "auto"),
         (nome_corto, "auto"),
     ]
-    msg = ""
-    for nome, modello in varianti:
+    msg, i = "", 0
+    for i, (nome, modello) in enumerate(varianti):
         msg = _sostituisci(testo, nome, modello, s)
         if len(msg) <= MAX_SMS:
-            return msg
-    return msg
+            return msg, True, i
+    return msg, False, i
+
+
+def componi(testo: str, s: ScadenzaVeicolo) -> tuple[str, bool]:
+    """Compone il messaggio restando entro MAX_SMS caratteri.
+
+    Se il testo pieno sfora, accorcia per gradi: prima toglie il modello
+    (resta la targa a identificare il veicolo), poi riduce il nome alle
+    prime due parole. Il nome del cliente e il mittente non si toccano.
+    Ritorna (messaggio, entro_limite): se nessuna variante sta in MAX_SMS
+    caratteri il messaggio è l'ultima variante e entro_limite è False —
+    chi invia NON deve spedirlo."""
+    msg, entro, _ = componi_con_variante(testo, s)
+    return msg, entro
+
+
+def _componi(testo: str, s: ScadenzaVeicolo) -> str:
+    """Solo il testo del messaggio (vedi componi per sapere se sta nei 160 caratteri)."""
+    return componi(testo, s)[0]
+
+
+def problemi_template(testo: str) -> list[str]:
+    """Elenco dei problemi del testo SMS (vuoto = testo valido).
+
+    Segnala come errori: testo vuoto, segnaposto non compilati (es. {TEL_OFFICINA}),
+    segnaposto sconosciuti, segnaposto malformati ([targa], {targa}, { NOME })
+    e parentesi graffe senza il loro abbinamento."""
+    validi = " ".join(SEGNAPOSTO_VALIDI)
+    if not (testo or "").strip():
+        return ["il testo è vuoto"]
+    problemi: list[str] = []
+    for m in dict.fromkeys(re.findall(r"\[[^\]]*\]", testo)):
+        problemi.append(f"{m} non è un segnaposto valido: i segnaposto si scrivono tra graffe e in maiuscolo ({validi})")
+    for g in dict.fromkeys(re.findall(r"\{[^{}]*\}", testo)):
+        if g in _SEGNAPOSTO_ACCETTATI:
+            continue
+        interno = g[1:-1].strip()
+        if "{" + interno.upper() + "}" in _SEGNAPOSTO_ACCETTATI:
+            problemi.append(f"{g} è scritto male: usa esattamente {{{interno.upper()}}} (maiuscolo, senza spazi)")
+        elif re.fullmatch(r"[A-Z_]+", interno):
+            problemi.append(f"{g} non è compilato o non esiste: sostituiscilo con il dato reale "
+                            f"(es. il telefono dell'officina) oppure usa uno dei segnaposto validi ({validi})")
+        else:
+            problemi.append(f"{g} non è un segnaposto valido ({validi})")
+    resto = re.sub(r"\{[^{}]*\}", "", testo)
+    if "{" in resto or "}" in resto:
+        problemi.append("c'è una parentesi graffa { o } senza il suo abbinamento")
+    return problemi
 
 
 def controlla_template(testo: str) -> None:
-    """Blocca l'estrazione se nel testo restano segnaposto non compilati
-    (tipicamente {TEL_OFFICINA}: il numero va scritto in dati/sms_testo.txt)."""
-    residui = set(re.findall(r"\{[A-Z_]+\}", testo)) - {"{NOME}", "{MARCA}", "{MODELLO}", "{TARGA}", "{MESE}"}
-    if residui:
+    """Blocca l'estrazione/l'invio se il testo ha errori (vedi problemi_template):
+    segnaposto non compilati come {TEL_OFFICINA} (il numero va scritto nel testo),
+    sconosciuti o malformati. Messaggio chiaro con i segnaposto validi."""
+    problemi = problemi_template(testo)
+    if problemi:
         raise ValueError(
-            f"Testo SMS incompleto: sostituisci {', '.join(sorted(residui))} nel file dei testi "
-            f"(dati/sms_testo.txt) con il dato reale, es. il telefono dell'officina.")
+            "Testo SMS non valido:\n- " + "\n- ".join(problemi)
+            + f"\nSegnaposto validi: {' '.join(SEGNAPOSTO_VALIDI)}. "
+              f"Il messaggio finale deve stare in {MAX_SMS} caratteri.")
+
+
+# ---- Testi per fase e composizione dei messaggi della coda ------------------
+
+def testi_sms(cartella_dati: Path) -> dict:
+    """I due testi in uso: normale (creato col predefinito se manca) e arretrato
+    (solo se il file esiste e non è vuoto: altrimenti si usa il testo normale)."""
+    normale = _testo_template(cartella_dati / "sms_testo.txt", TESTO_PREDEFINITO)
+    percorso = cartella_dati / "sms_testo_arretrato.txt"
+    arretrato = None
+    if percorso.exists():
+        arretrato = percorso.read_text(encoding="utf-8").strip() or None
+    return {"normale": normale, "arretrato": arretrato}
+
+
+def scadenza_in_arretrato(scadenza_iso: str | None, oggi: date | None = None) -> bool:
+    """La scadenza è di un mese già passato (fase ARRETRATO dello scadenzario)."""
+    oggi = oggi or date.today()
+    try:
+        d = date.fromisoformat(scadenza_iso) if scadenza_iso else None
+    except ValueError:
+        return False
+    return bool(d) and (d.year, d.month) < (oggi.year, oggi.month)
+
+
+def testo_per_scadenza(testi: dict, scadenza_iso: str | None, oggi: date | None = None) -> tuple[str, str]:
+    """(testo, tipo) per una voce di coda: i veicoli in fase ARRETRATO usano
+    sms_testo_arretrato.txt se esiste, come lista_sms; altrimenti il testo normale."""
+    if testi.get("arretrato") and scadenza_in_arretrato(scadenza_iso, oggi):
+        return testi["arretrato"], "arretrato"
+    return testi["normale"], "normale"
+
+
+def controlla_testi(testi: dict, scadenze_iso=()) -> None:
+    """Controlla il testo normale e, solo se qualche voce lo usa, quello arretrato."""
+    controlla_template(testi["normale"])
+    oggi = date.today()
+    if testi.get("arretrato") and any(scadenza_in_arretrato(x, oggi) for x in scadenze_iso):
+        try:
+            controlla_template(testi["arretrato"])
+        except ValueError as e:
+            raise ValueError("Testo SMS arretrato (sms_testo_arretrato.txt): " + str(e)) from None
+
+
+def scadenza_da_riga(r: dict) -> ScadenzaVeicolo:
+    """Un ScadenzaVeicolo minimo ricavato da una voce di coda (dict)."""
+    return ScadenzaVeicolo(
+        veicolo_id=r.get("veicolo_id") or 0, telaio=r.get("telaio") or "",
+        marca=r.get("marca") or "", modello=r.get("modello") or "",
+        punto_vendita="", cliente=r.get("cliente") or "", telefono=r.get("telefono") or "",
+        data_immatricolazione=None, fonte_data="", ultima_revisione=None,
+        scadenza=date.fromisoformat(r["scadenza"]) if r.get("scadenza") else None,
+        giorni_rimanenti=None, stato="", ultimo_esito="", targa=r.get("targa") or "")
+
+
+MOTIVO_TESTO_LUNGO = f"testo oltre {MAX_SMS} caratteri"
+
+
+def annota_coda_sms(righe: list[dict], testi: dict, oggi: date | None = None,
+                    blocca_oltre_limite: bool = False) -> list[dict]:
+    """Aggiunge a ogni voce SMS non ancora inviata il messaggio composto col testo
+    della sua fase (normale/arretrato): `messaggio`, `caratteri`, `oltre_160`,
+    `tipo_testo`. Con blocca_oltre_limite=True una voce il cui testo non sta in
+    160 caratteri diventa trattenuta (motivo "testo oltre 160 caratteri"): resta
+    in coda ma non parte. Gli export, invece, la segnalano soltanto."""
+    for r in righe:
+        if r.get("inviato_il"):
+            continue
+        testo, tipo = testo_per_scadenza(testi, r.get("scadenza"), oggi)
+        msg, entro = componi(testo, scadenza_da_riga(r))
+        r["messaggio"], r["caratteri"], r["oltre_160"], r["tipo_testo"] = msg, len(msg), not entro, tipo
+        if blocca_oltre_limite and not entro and not r.get("trattenuta"):
+            r["trattenuta"], r["motivo"] = True, MOTIVO_TESTO_LUNGO
+    return righe
+
+
+def righe_export_coda(righe: list[dict], testi: dict, oggi: date | None = None) -> list[dict]:
+    """Righe pronte per l'export SMS dalla coda (solo chi ha un cellulare valido)."""
+    annota_coda_sms(righe, testi, oggi)
+    risultato = []
+    for r in righe:
+        numero = _cellulare(r.get("telefono") or "")
+        if not numero:
+            continue
+        risultato.append({
+            "telefono": numero, "nome": r["cliente"], "targa": r.get("targa") or "",
+            "scadenza": date.fromisoformat(r["scadenza"]).strftime("%d/%m/%Y") if r.get("scadenza") else "",
+            "messaggio": r["messaggio"], "oltre_160": r["oltre_160"], "tipo_testo": r["tipo_testo"],
+        })
+    return risultato
 
 
 def lista_sms(conn: sqlite3.Connection, arretrato: bool = False,
@@ -100,7 +258,8 @@ def lista_sms(conn: sqlite3.Connection, arretrato: bool = False,
     valido e quelli con esito già registrato per la scadenza corrente."""
     base = base or Path(".")
     oggi = oggi or date.today()
-    scadenze = da_contattare(calcola_scadenze(conn, oggi=oggi))
+    # clienti con più veicoli: entra solo il più recente (o chi è stato scelto a mano)
+    scadenze = [s for s in da_contattare(calcola_scadenze(conn, oggi=oggi)) if s.sms_ok]
     if arretrato:
         selezione = [s for s in scadenze if s.fase == "ARRETRATO" and s.ultimo_esito == ""]
         testo = _testo_template(base / "dati" / "sms_testo_arretrato.txt", TESTO_ARRETRATO_PREDEFINITO)
@@ -118,6 +277,7 @@ def lista_sms(conn: sqlite3.Connection, arretrato: bool = False,
         if numero in visti:
             continue
         visti.add(numero)
+        messaggio, entro = componi(testo, s)
         righe.append({
             "telefono": numero,
             "nome": s.cliente,
@@ -125,7 +285,8 @@ def lista_sms(conn: sqlite3.Connection, arretrato: bool = False,
             "marca": s.marca,
             "modello": s.modello,
             "scadenza": s.scadenza.strftime("%d/%m/%Y") if s.scadenza else "",
-            "messaggio": _componi(testo, s),
+            "messaggio": messaggio,
+            "oltre_160": not entro,
             "veicolo_id": s.veicolo_id,
             "scadenza_iso": s.scadenza.isoformat() if s.scadenza else "",
         })
@@ -151,13 +312,12 @@ def testo_campagna_smscafe(testo_template: str, righe: list[dict]) -> str:
     if mesi:
         mm_aaaa = mesi.most_common(1)[0][0]          # "09/2026"
         mese_txt = f"{MESI_IT[int(mm_aaaa[:2])]} {mm_aaaa[3:]}"
-    msg = (testo_template
-           .replace("{MODELLO} targa {TARGA}", "auto")
+    msg = (_senza_targa(testo_template.replace("{MODELLO} targa {TARGA}", "auto"))
            .replace("{MODELLO}", "auto")
            .replace("{TARGA}", "")
            .replace("{NOME}", "<Nome>")
            .replace("{MESE}", mese_txt))
-    return re.sub(r"\s{2,}", " ", msg).replace(" ,", ",").strip()
+    return _pulisci(msg)
 
 
 def _nome_entro_budget(nominativo: str, budget: int) -> str:
@@ -176,37 +336,64 @@ def _nome_entro_budget(nominativo: str, budget: int) -> str:
     return "Cliente"
 
 
-def crea_excel_smscafe(righe: list[dict], testo_template: str | None = None) -> bytes:
+def crea_excel_smscafe(righe: list[dict], testo_template: str | None = None,
+                      testo_arretrato: str | None = None) -> bytes:
     """File Excel nel formato atteso dall'import di SMS Café:
     colonna A = Nome (nome proprio: è quello che compila il campo <Nome>),
     B = Cognome, C = Cellulare (obbligatorio), prima riga con etichette.
-    Il secondo foglio contiene il testo della campagna pronto da incollare."""
+    Il secondo foglio contiene il testo della campagna pronto da incollare.
+
+    Le righe con `oltre_160` vengono segnalate nella colonna Avviso. Le righe con
+    `tipo_testo` = "arretrato" (coda con testo arretrato) hanno il loro testo di
+    campagna a parte (colonna Testo)."""
     import io
 
     import openpyxl
     from openpyxl.styles import Font
+    # Il {MESE} di ciascun testo campagna si calcola solo sulle righe che lo usano:
+    # l'arretrato sulle righe arretrate, il normale sulle altre (altrimenti le voci
+    # arretrate di mesi passati trascinerebbero il mese del testo normale).
+    righe_arr = [r for r in righe if r.get("tipo_testo") == "arretrato"]
+    testo_arr = testo_campagna_smscafe(testo_arretrato, righe_arr) if (testo_arretrato and righe_arr) else ""
+    # Senza testo arretrato (o senza righe arretrate) tutte le righe usano il testo normale.
+    # Se restassero solo righe arretrate, il testo normale non serve a nessuna riga: si
+    # calcola comunque su tutte, come prima, per non lasciare {MESE} vuoto.
+    righe_normali = [r for r in righe if not (testo_arr and r.get("tipo_testo") == "arretrato")] or righe
     # Budget caratteri per il nome: 160 meno la parte fissa del testo campagna.
-    testo = testo_campagna_smscafe(testo_template, righe) if testo_template else ""
+    testo = testo_campagna_smscafe(testo_template, righe_normali) if testo_template else ""
     budget_nome = MAX_SMS - (len(testo) - len("<Nome>")) if testo else 24
+    budget_arr = MAX_SMS - (len(testo_arr) - len("<Nome>")) if testo_arr else budget_nome
 
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Contatti"
-    ws.append(["Nome", "Cognome", "Cellulare", "Targa", "Scadenza revisione", "Messaggio singolo (riferimento)"])
+    ws.append(["Nome", "Cognome", "Cellulare", "Targa", "Scadenza revisione",
+               "Messaggio singolo (riferimento)", "Avviso", "Testo"])
     for cella in ws[1]:
         cella.font = Font(bold=True)
     generici = 0
     nome_piu_lungo = 0
+    nome_piu_lungo_arr = 0
+    oltre = 0
     for r in righe:
         cognome, _ = _dividi_nome(r["nome"])
-        nome_proprio = _nome_entro_budget(r["nome"], budget_nome)
+        arretrato = bool(testo_arr) and r.get("tipo_testo") == "arretrato"
+        nome_proprio = _nome_entro_budget(r["nome"], budget_arr if arretrato else budget_nome)
         if nome_proprio == "Cliente":
             generici += 1
-        nome_piu_lungo = max(nome_piu_lungo, len(nome_proprio))
+        if arretrato:
+            nome_piu_lungo_arr = max(nome_piu_lungo_arr, len(nome_proprio))
+        else:
+            nome_piu_lungo = max(nome_piu_lungo, len(nome_proprio))
         r["nome_proprio"] = nome_proprio
+        avviso = ""
+        if r.get("oltre_160"):
+            oltre += 1
+            avviso = f"{MOTIVO_TESTO_LUNGO}: accorcia il testo"
         ws.append([nome_proprio, cognome.title(), r["telefono"], r.get("targa", ""),
-                   r.get("scadenza", ""), r.get("messaggio", "")])
-    for lettera, larghezza in zip("ABCDEF", (22, 22, 14, 10, 16, 70)):
+                   r.get("scadenza", ""), r.get("messaggio", ""), avviso,
+                   "arretrato" if arretrato else ("normale" if r.get("tipo_testo") else "")])
+    for lettera, larghezza in zip("ABCDEFGH", (22, 22, 14, 10, 16, 70, 42, 10)):
         ws.column_dimensions[lettera].width = larghezza
 
     if testo:
@@ -223,6 +410,17 @@ def crea_excel_smscafe(righe: list[dict], testo_template: str | None = None) -> 
             ws2["A7"] = f'{generici} contatti senza nome utilizzabile (aziende/nomi lunghissimi): riceveranno "Gentile Cliente".'
         ws2["A8"] = "Import: 1ª riga etichette = SÌ; Nome=Colonna A, Cognome=Colonna B, Cellulare=Colonna C."
         ws2["A9"] = "Consiglio: importa in una categoria dedicata (es. REVISIONI SETTEMBRE 2026)."
+        if oltre:
+            ws2["A10"] = (f"ATTENZIONE: {oltre} messaggi singoli superano {MAX_SMS} caratteri (vedi colonna Avviso "
+                          "del foglio Contatti): controlla il testo prima di inviare.")
+            ws2["A10"].font = Font(bold=True, color="FFC00000")
+        if testo_arr:
+            ws2["A12"] = "TESTO PER I CONTATTI IN ARRETRATO (colonna Testo = arretrato): importali in una campagna a parte"
+            ws2["A12"].font = Font(bold=True)
+            ws2["A13"] = testo_arr
+            lunghezza_arr = len(testo_arr) - len("<Nome>") + max(nome_piu_lungo_arr, len("Cliente"))
+            ws2["A14"] = (f"Lunghezza massima garantita: {lunghezza_arr} caratteri "
+                          + ("(OK, entro 160)" if lunghezza_arr <= MAX_SMS else "(ATTENZIONE: accorcia il testo arretrato)"))
         ws2.column_dimensions["A"].width = 120
     buf = io.BytesIO()
     wb.save(buf)
@@ -239,9 +437,10 @@ def esporta_csv(righe: list[dict], percorso: Path) -> Path:
     percorso.parent.mkdir(parents=True, exist_ok=True)
     with open(percorso, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
-        w.writerow(["Telefono", "Nome", "Targa", "Scadenza", "Messaggio", "Caratteri"])
+        w.writerow(["Telefono", "Nome", "Targa", "Scadenza", "Messaggio", "Caratteri", "Avviso"])
         for r in righe:
-            w.writerow([r["telefono"], r["nome"], r["targa"], r["scadenza"], r["messaggio"], len(r["messaggio"])])
+            w.writerow([r["telefono"], r["nome"], r["targa"], r["scadenza"], r["messaggio"],
+                        len(r["messaggio"]), MOTIVO_TESTO_LUNGO if r.get("oltre_160") else ""])
     return percorso
 
 
